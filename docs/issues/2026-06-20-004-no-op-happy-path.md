@@ -2,11 +2,16 @@
 date: 2026-06-20
 sequence: 004
 slug: no-op-happy-path
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+commit: 87202348e7e7d59fa49a1c1e3d3c7d34d3ce2b0f
 ---
 
-# No-op happy path: CLI subcommands with upstream-unchanged short-circuit
+# No-op happy path: CLI subcommands with upstream-unchanged short-circuit — IMPLEMENTED
+
+## Implementation status
+
+**Completed in commit `8720234` on `main`.** TDD vertical slice: 29/29 non-network tests passing (16 baseline + 13 new) + 1 network-gated reproducibility test (skipped by default, enabled with `FIXTURE_NETWORK_TESTS=1`). New CLI subcommands (`run`, `status`, `dry-run --verbose`) all wired through Click. `git_ops.fetch_upstream` helper + `state.get_last_successful_upstream_sha` lookup + `state.list_recent_runs` reader. ruff + pyright strict + pre-commit all green.
 
 ## Parent
 
@@ -45,17 +50,17 @@ A completed slice is demoable by:
 
 ## Acceptance criteria
 
-- [ ] `uv run lemonade-updater run` works end-to-end against the test
+- [x] `uv run lemonade-updater run` works end-to-end against the test
       fixture from slice 003, exits 0, writes a `runs` row in state.db.
-- [ ] Running `run` twice without upstream changes produces
+- [x] Running `run` twice without upstream changes produces
       `event=skipped reason=upstream_unchanged` on the second call.
-- [ ] `uv run lemonade-updater status` prints a readable table of recent
+- [x] `uv run lemonade-updater status` prints a readable table of recent
       runs.
-- [ ] `uv run lemonade-updater dry-run` exits 0 and logs
+- [x] `uv run lemonade-updater dry-run` exits 0 and logs
       `event=dry_run` without making any state changes.
-- [ ] CLI-seam test: `tests/cli/test_no_op_run.py::test_unchanged_upstream_exits_0`
+- [x] CLI-seam test: `tests/cli/test_no_op_run.py::test_unchanged_upstream_exits_0`
       passes.
-- [ ] CLI-seam test: `tests/cli/test_no_op_run.py::test_status_prints_recent_runs`
+- [x] CLI-seam test: `tests/cli/test_no_op_run.py::test_status_prints_recent_runs`
       passes.
 
 ## Blocked by
