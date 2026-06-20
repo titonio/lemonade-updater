@@ -158,3 +158,63 @@ def record_run(
         last_rowid: int | None = cur.lastrowid
         assert last_rowid is not None, "INSERT into autoincrement column must return id"
         return last_rowid
+
+
+def get_last_successful_upstream_sha(path: Path) -> str | None:
+    """Return the ``upstream_sha_after`` of the most recent successful Run.
+
+    Used by the slice-004 short-circuit: if the freshly fetched upstream
+    SHA matches the SHA recorded by the last successful Run, the agent
+    can skip the Rebase. A ``None`` return means no successful Run has
+    ever been recorded (so the next Run must execute, not skip).
+
+    Args:
+        path: SQLite database file. Schema is created if absent.
+
+    Returns:
+        The ``upstream_sha_after`` string from the most recent row with
+        ``outcome = 'success'`` (by ``started_at`` descending), or
+        ``None`` if no such row exists.
+    """
+    init_db(path)
+
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT upstream_sha_after FROM runs
+            WHERE outcome = ? AND upstream_sha_after IS NOT NULL
+            ORDER BY started_at DESC, id DESC
+            LIMIT 1
+            """,
+            (OUTCOME_SUCCESS,),
+        ).fetchone()
+
+    if row is None:
+        return None
+    return row[0]
+
+
+def list_recent_runs(path: Path, *, limit: int = 5) -> list[dict[str, Any]]:
+    """Return the most recent ``limit`` runs as a list of dicts.
+
+    Each dict has the same keys as the ``runs`` table columns
+    (``id``, ``started_at``, ``finished_at``, ``outcome``,
+    ``failure_stage``, ``upstream_sha_before``, ``upstream_sha_after``,
+    ``image_sha_before``, ``image_sha_after``, ``rebase_commits``,
+    ``conflicts_total``, ``conflicts_resolved_by_llm``, ``llm_calls``,
+    ``notes``). Returned in reverse-chronological order (newest first).
+    The ``status`` subcommand uses this to render a human-readable table.
+    """
+    init_db(path)
+
+    columns_clause = ", ".join(_RUNS_COLUMNS)
+    with sqlite3.connect(path) as conn:
+        rows = conn.execute(
+            f"SELECT {columns_clause} FROM runs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        result.append({col: row[idx] for idx, col in enumerate(_RUNS_COLUMNS)})
+    return result

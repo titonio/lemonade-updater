@@ -1,0 +1,7 @@
+# Sample config.ini for lemonade-updater.
+# Copy to ./config.ini and edit the absolute path and branch.
+[lemonade.repo]
+path = /absolute/path/to/your/lemonade-fork
+
+[lemonade.rebase]
+branch = lemonade-fork
