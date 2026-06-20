@@ -4,7 +4,7 @@ sequence: 004
 slug: no-op-happy-path
 status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
-commit: 87202348e7e7d59fa49a1c1e3d3c7d34d3ce2b0f
+commit: 87202340f9f10b84b54c0fe5d722df0dce18d638
 ---
 
 # No-op happy path: CLI subcommands with upstream-unchanged short-circuit — IMPLEMENTED
