@@ -2,8 +2,9 @@
 date: 2026-06-20
 sequence: 005
 slug: backup-and-rollback-primitives
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+commit: fcb18af
 ---
 
 # Backup + rollback primitives
