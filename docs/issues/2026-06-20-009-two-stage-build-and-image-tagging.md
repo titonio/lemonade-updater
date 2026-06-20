@@ -2,7 +2,8 @@
 date: 2026-06-20
 sequence: 009
 slug: two-stage-build-and-image-tagging
-status: drafted
+status: implemented
+commit: 04626e5
 parent: 2026-06-20-001-lemonade-updater-prd
 ---
 
