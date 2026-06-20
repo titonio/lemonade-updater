@@ -2,8 +2,9 @@
 date: 2026-06-20
 sequence: 006
 slug: conflict-detection-and-rebase-orchestration
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+commit: 80c266a
 ---
 
 # Conflict detection + rebase orchestration
