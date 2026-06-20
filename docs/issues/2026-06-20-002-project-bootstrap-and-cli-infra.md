@@ -2,11 +2,18 @@
 date: 2026-06-20
 sequence: 002
 slug: project-bootstrap-and-cli-infra
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+commit: 6581a5b74d7a05f945f43095bb165d8899cb0c71
 ---
 
-# Project bootstrap + CLI infrastructure
+# Project bootstrap + CLI infrastructure — IMPLEMENTED
+
+## Implementation status
+
+**Completed in commit `6581a5b` on `main`.** TDD vertical slice: 10/10 tests passing, ruff + pyright strict + pre-commit all green.
+
+All 7 acceptance criteria met. See subagent deliverable in commit message for the implementation note about `additional_dependencies` in the pre-commit pyright hook (the spec's `pyrightconfig.json` is exactly as required; only the hook needed extra hints to type-check tests in pre-commit's isolated venv).
 
 ## Parent
 
