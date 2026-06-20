@@ -941,8 +941,13 @@ def run_workflow(
     started_at_dt = datetime.now(UTC)
     started_at = started_at_dt.isoformat()
     if resolution_config is None:
+        # Slice 013: plumb the configured LLM model from config.llm.model.
+        # ``DEFAULT_LLM_MODEL`` remains as the canonical fallback constant
+        # used by callers that build ``ResolutionConfig`` directly (e.g.
+        # resolver tests / ad-hoc invocations that do not go through
+        # ``load_config``).
         resolution_config = ResolutionConfig(
-            llm_model=DEFAULT_LLM_MODEL,
+            llm_model=config.llm.model,
             tool_call_budget=DEFAULT_TOOL_CALL_BUDGET,
             max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
         )

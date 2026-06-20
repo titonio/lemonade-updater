@@ -2,7 +2,7 @@
 date: 2026-06-20
 sequence: 013
 slug: configurable-llm-model
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
 ---
 

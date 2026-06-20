@@ -33,6 +33,12 @@ DEFAULT_COMPOSE_FILE = Path("compose.yaml")
 # Default base URL the smoke runner probes.
 DEFAULT_SMOKE_BASE_URL = "http://localhost:13305"
 
+# Slice 013: default LLM model name. Matches the prior hard-coded
+# ``DEFAULT_LLM_MODEL`` constant in workflow.py so existing operators
+# see no behavioral change unless they opt in via ``[llm] model = ...``
+# in config.ini.
+DEFAULT_LLM_MODEL = "gpt-4o-mini"
+
 # Slice 012: profile mode is documentation/intent only. ``fixture``
 # targets the local test fixture under ``fixtures/lemonade/``;
 # ``production`` targets the operator's real fork. The orchestrator
@@ -41,6 +47,21 @@ DEFAULT_SMOKE_BASE_URL = "http://localhost:13305"
 # is using.
 ProfileMode = Literal["fixture", "production"]
 DEFAULT_MODE: ProfileMode = "fixture"
+
+
+class LLMConfig(BaseModel):
+    """LLM settings for the resolver.
+
+    Slice 013 introduces a single ``model`` field. The operator edits
+    ``[llm] model = ...`` in config.ini to switch providers without
+    touching code. Future slices may add ``temperature``,
+    ``max_tokens``, etc. -- but per the slice spec, only the model
+    name is in scope here.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str = DEFAULT_LLM_MODEL
 
 
 class Config(BaseModel):
@@ -61,6 +82,9 @@ class Config(BaseModel):
             orchestrator does not branch on this -- it documents
             operator intent only. Defaults to ``"fixture"`` for
             safety.
+        llm: LLM settings (slice 013). Currently exposes a single
+            ``model`` field. Defaults to ``gpt-4o-mini`` so existing
+            deployments see no change unless the operator opts in.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -70,6 +94,7 @@ class Config(BaseModel):
     compose_file: Path = DEFAULT_COMPOSE_FILE
     smoke_base_url: str = DEFAULT_SMOKE_BASE_URL
     mode: ProfileMode = DEFAULT_MODE
+    llm: LLMConfig = LLMConfig()
 
 
 def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
@@ -150,10 +175,19 @@ def load_config(path: Path) -> Config:
         if raw:
             mode = raw  # type: ignore[assignment] -- validated by pydantic below
 
+    # Slice 013: LLM model name. Default gpt-4o-mini so existing
+    # deployments see no change unless the operator opts in.
+    llm_model = DEFAULT_LLM_MODEL
+    if parser.has_section("llm") and parser.has_option("llm", "model"):
+        raw = parser.get("llm", "model").strip()
+        if raw:
+            llm_model = raw
+
     return Config(
         lemonade_repo_path=repo_path,
         lemonade_rebase_branch=branch,
         compose_file=compose_file,
         smoke_base_url=smoke_base_url,
         mode=mode,
+        llm=LLMConfig(model=llm_model),
     )

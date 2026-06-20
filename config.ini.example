@@ -23,3 +23,11 @@ base_url = http://localhost:13305
 # given deployment is running.
 [profile]
 mode = fixture
+
+# Slice 013: LLM model passed to ``litellm.completion`` for conflict
+# resolution. Default ``gpt-4o-mini`` matches the prior hard-coded
+# constant so existing deployments see no change. Operators can swap
+# in any model id that litellm routes -- e.g. ``anthropic/claude-3-5-sonnet``,
+# ``minimax/minimax-M3``, ``ollama/llama3``, etc. -- without editing code.
+[llm]
+model = gpt-4o-mini
