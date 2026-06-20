@@ -12,5 +12,6 @@ repos:
       - id: pyright
         additional_dependencies:
           - click
+          - litellm
           - pydantic
           - pytest
