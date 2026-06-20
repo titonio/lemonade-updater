@@ -4,6 +4,7 @@ sequence: 013
 slug: configurable-llm-model
 status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+implemented_by_commit: e639021
 ---
 
 # Configurable LLM model via config.ini
