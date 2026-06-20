@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright_cache/
+
+# uv
+.uv-cache/
+
+# lemonade-updater runtime artifacts
+state.db
+state.db-journal
+state.db-shm
+state.db-wal
+logs/
+.lemonade-updater/backups/
+*.bundle
+
+# lemonade fixture (real clone, not source)
+fixtures/lemonade/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
