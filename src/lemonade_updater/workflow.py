@@ -1,6 +1,6 @@
-"""End-to-end Phase 1 rebase loop (slice 008).
+"""End-to-end Phase 1 rebase loop (slice 008 + slice 009).
 
-Wires the primitives from slices 5/6/7 into the ``run`` workflow:
+Wires the primitives from slices 5/6/7/9 into the ``run`` workflow:
 
   1. ``fetch_upstream`` (slice 6)
   2. ``capture_backup`` (slice 5)
@@ -9,7 +9,10 @@ Wires the primitives from slices 5/6/7 into the ``run`` workflow:
      the resolved content to disk + ``git add`` + ``git rebase --continue``
   5. Gate A: ``host_build`` (slice 008); on failure, re-invoke the
      resolver with a fix-up prompt up to ``max_attempts - 1`` retries.
-  6. ``record_run`` row in state.db
+  6. Gate B: ``docker_build`` + ``binary_sanity`` + ``tag_current`` +
+     ``prune_old`` (slice 009). On failure, abort the rebase and exit 1.
+  7. ``record_run`` row in state.db (with ``image_sha_after`` from
+     Gate B).
 
 The orchestrator is split out of :mod:`lemonade_updater.cli` so tests
 can drive it directly without going through Click. The CLI command
@@ -19,7 +22,7 @@ Per CONTEXT.md, exhausting the resolution budget triggers a
 whole-rebase abort, not a "skip and continue". After the
 budget is exhausted we run ``git rebase --abort`` and exit 1; the
 state.db row records ``outcome=failed, failure_stage=resolve`` (or
-``gate_a`` if the build never passes).
+``gate_a`` / ``gate_b`` for the corresponding gate).
 """
 
 from __future__ import annotations
@@ -32,8 +35,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lemonade_updater import backup, git_ops, log, state
-from lemonade_updater.build import BuildResult, host_build
+from lemonade_updater import backup, git_ops, images, log, state
+from lemonade_updater.build import BuildResult, binary_sanity, docker_build, host_build
 from lemonade_updater.config import Config
 from lemonade_updater.errors import BudgetExhausted, GitError, RollbackFailed
 from lemonade_updater.resolver.client import ToolRunner
@@ -373,6 +376,10 @@ class RunOutcome(BaseModel):
             equals ``upstream_sha_before`` for a clean run; may differ
             if upstream moved during a long Run — but in practice it
             does not).
+        image_sha_after: Underlying docker image SHA of the newly
+            tagged ``lemonade:current`` after a successful Gate B
+            (slice 009). ``None`` for non-success outcomes or when
+            Gate B did not run.
         notes: Free-form human-readable note (e.g. "build directory
             not present; skipping").
     """
@@ -384,6 +391,7 @@ class RunOutcome(BaseModel):
     failure_stage: str | None = None
     upstream_sha_before: str | None = None
     upstream_sha_after: str | None = None
+    image_sha_after: str | None = None
     notes: str | None = None
 
 
@@ -400,6 +408,7 @@ def _record_outcome(
     conflicts_total: int = 0,
     conflicts_resolved_by_llm: int = 0,
     llm_calls: int = 0,
+    image_sha_after: str | None = None,
 ) -> None:
     """Emit ``record_run`` and log ``record_run`` event."""
     state.record_run(
@@ -414,6 +423,7 @@ def _record_outcome(
         conflicts_total=conflicts_total,
         conflicts_resolved_by_llm=conflicts_resolved_by_llm,
         llm_calls=llm_calls,
+        image_sha_after=image_sha_after,
         notes=notes,
     )
     log.emit(
@@ -421,6 +431,7 @@ def _record_outcome(
         outcome=outcome_value,
         failure_stage=failure_stage,
         upstream_sha_after=upstream_sha_after,
+        image_sha_after=image_sha_after,
     )
 
 
@@ -758,7 +769,102 @@ def run_workflow(
     if build_result.notes:
         notes_acc.append(build_result.notes)
 
-    # 6. record run + emit executed
+    # 6. Gate B: docker build + binary sanity + tag + prune.
+    #
+    # Per CONTEXT.md and the slice-009 spec, after Gate A passes we
+    # run the docker build, sanity-check the embedded `lemond` binary,
+    # retag the new image as `lemonade:current`, and prune old tags.
+    # The mapping from the git SHA (used in the docker tag) to the
+    # content-addressable docker image SHA (recorded in state.db) is
+    # captured via ``images.current_image_sha()``.
+    # Per the slice-009 constraints, we do NOT deploy (compose-up +
+    # smoke tests) -- that is slice 010.
+    gate_b_result = docker_build(config.lemonade_repo_path)
+    log.emit(
+        "docker_build",
+        exit_code=gate_b_result.exit_code,
+        duration_seconds=gate_b_result.duration_seconds,
+        notes=gate_b_result.notes,
+        stderr_tail_lines=len(gate_b_result.last_stderr_lines),
+    )
+    if gate_b_result.exit_code != 0:
+        notes = "; ".join(
+            [
+                f"gate B (docker build) failed: exit={gate_b_result.exit_code}",
+                *(notes_acc or []),
+            ]
+        ).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_B,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+        )
+        return RunOutcome(
+            exit_code=1,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_B,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+        )
+
+    # The versioned tag uses the git HEAD SHA at the time docker_build
+    # ran. We re-resolve HEAD here (it equals the SHA we just built
+    # with, but reading it makes the orchestrator self-documenting).
+    head_sha = git_ops.current_head(config.lemonade_repo_path)
+    image_tag = f"lemonade:{head_sha}"
+    sane = binary_sanity(image_tag)
+    log.emit("binary_sanity", image=image_tag, ok=sane)
+    if not sane:
+        notes = "; ".join(
+            [
+                f"gate B (binary sanity) failed: {image_tag}",
+                *(notes_acc or []),
+            ]
+        ).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_B,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+        )
+        return RunOutcome(
+            exit_code=1,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_B,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+        )
+
+    # Retag the new image as lemonade:current. This is the mutable
+    # tag the docker-compose file references (ADR-0002).
+    images.tag_current(head_sha)
+    log.emit("tag_current", image=image_tag)
+
+    # Prune old versioned images, keeping the most recent 5.
+    images.prune_old(keep_last_n=5)
+    log.emit("prune_old", keep_last_n=5)
+
+    # Capture the underlying docker image SHA for state.db.
+    image_sha_after = images.current_image_sha()
+
+    # 7. record run + emit executed
     notes = "; ".join(notes_acc) or None
     _record_outcome(
         db_path,
@@ -772,6 +878,7 @@ def run_workflow(
         conflicts_total=conflicts_total,
         conflicts_resolved_by_llm=conflicts_resolved_by_llm,
         llm_calls=llm_calls,
+        image_sha_after=image_sha_after,
     )
     log.emit(
         "executed",
@@ -779,6 +886,7 @@ def run_workflow(
         upstream_sha_after=upstream_sha,
         rebase_commits=rebase_commits,
         conflicts_total=conflicts_total,
+        image_sha_after=image_sha_after,
     )
     return RunOutcome(
         exit_code=0,
@@ -786,6 +894,7 @@ def run_workflow(
         failure_stage=None,
         upstream_sha_before=upstream_sha_before,
         upstream_sha_after=upstream_sha,
+        image_sha_after=image_sha_after,
         notes=notes,
     )
 

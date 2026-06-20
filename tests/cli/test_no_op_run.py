@@ -3,6 +3,11 @@
 These tests build a tiny fake upstream repo and a fork repo that points
 at it, then drive the real `lemonade-updater` CLI through Click's
 CliRunner. State is isolated to ``tmp_path``; no network access.
+
+Slice 009 adds Gate B (docker build + binary sanity + tag + prune) to
+the orchestrator, which means every `run` test must mock the docker
+CLI so the suite passes on hosts without docker. We do that by patching
+``subprocess.run`` with ``_mock_docker_subprocess``.
 """
 
 from __future__ import annotations
@@ -11,6 +16,8 @@ import json
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
 
 from click.testing import CliRunner
 
@@ -29,6 +36,51 @@ def _run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedP
         text=True,
         check=check,
     )
+
+
+def _fake_completed(
+    returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """Build a CompletedProcess-like object as subprocess.run would return."""
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+_fake_completed_count = 0
+_real_subprocess_run = subprocess.run
+
+
+def _mock_docker_subprocess(
+    cmd: list[str], *args: Any, **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
+    """Mock docker subcommands for tests that don't gate on DOCKER_TESTS.
+
+    Lets real ``git`` calls through (via the captured ``_real_subprocess_run``);
+    stubs ``docker build`` / ``run`` / ``inspect`` / ``tag`` / ``images`` /
+    ``rmi`` so the orchestrator can complete Gate B without an actual docker
+    daemon.
+    """
+    if cmd[:1] != ["docker"]:
+        return cast(
+            subprocess.CompletedProcess[str],
+            _real_subprocess_run(cmd, *args, **kwargs),  # noqa: S603 -- controlled passthrough
+        )
+    if cmd[1] == "build":
+        return _fake_completed(returncode=0, stdout="mocking docker build\n", stderr="")
+    if cmd[1] == "run":
+        return _fake_completed(returncode=0, stdout="lemond --help\n", stderr="")
+    if cmd[1] == "inspect":
+        return _fake_completed(returncode=0, stdout="sha256:deadbeefcafe\n", stderr="")
+    if cmd[1] == "tag":
+        return _fake_completed(returncode=0)
+    if cmd[1] == "images":
+        return _fake_completed(returncode=0, stdout="")
+    if cmd[1] == "rmi":
+        return _fake_completed(returncode=0)
+    return _fake_completed(returncode=1, stderr=f"unexpected docker cmd: {cmd}")
+
+
+# Silence pyright unused-Any warning.
+_ = cast
 
 
 def _make_fake_upstream(tmp_path: Path) -> Path:
@@ -108,11 +160,12 @@ def test_run_writes_state_row_on_first_invocation(tmp_path: Path) -> None:
     cfg = _write_config(tmp_path, repo_path=fork, db_path=db_path)
 
     runner = CliRunner()
-    result = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        result = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
 
     assert result.exit_code == 0, (
         f"run failed (exit {result.exit_code}):\n"
@@ -148,11 +201,12 @@ def test_unchanged_upstream_exits_0(tmp_path: Path) -> None:
     runner = CliRunner()
 
     # First run: produces event=executed (or similar non-skipped event)
-    first = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        first = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
     assert first.exit_code == 0, first.output
     first_events = _jsonl_events(first.output)
     assert "skipped" not in {e["event"] for e in first_events}
@@ -189,11 +243,12 @@ def test_run_records_state_when_upstream_advances(tmp_path: Path) -> None:
     runner = CliRunner()
 
     # First run.
-    r1 = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        r1 = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
     assert r1.exit_code == 0, r1.output
 
     # Advance upstream.
@@ -204,11 +259,12 @@ def test_run_records_state_when_upstream_advances(tmp_path: Path) -> None:
     _run_git(upstream, "commit", "--quiet", "-m", "bump base image")
 
     # Second run: upstream has moved; should NOT short-circuit.
-    r2 = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        r2 = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
     assert r2.exit_code == 0, r2.output
     events = _jsonl_events(r2.output)
     assert "skipped" not in {
@@ -236,11 +292,12 @@ def test_status_prints_recent_runs(tmp_path: Path) -> None:
     runner = CliRunner()
 
     # Seed one run.
-    r1 = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        r1 = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
     assert r1.exit_code == 0, r1.output
 
     # Fetch the row's SHA so we can assert the table mentions it.
@@ -318,11 +375,12 @@ def test_dry_run_does_not_short_circuit_real_run(tmp_path: Path) -> None:
 
     # A real `run` should still execute (not short-circuit) because dry-run
     # didn't record a successful run.
-    r = runner.invoke(
-        main,
-        ["--config", str(cfg), "run"],
-        env={"LEMONADE_UPDATER_DB": str(db_path)},
-    )
+    with patch("subprocess.run", side_effect=_mock_docker_subprocess):
+        r = runner.invoke(
+            main,
+            ["--config", str(cfg), "run"],
+            env={"LEMONADE_UPDATER_DB": str(db_path)},
+        )
     assert r.exit_code == 0, r.output
     events = _jsonl_events(r.output)
     assert "skipped" not in {

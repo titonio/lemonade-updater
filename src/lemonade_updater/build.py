@@ -1,22 +1,34 @@
-"""Host-side build primitives (Gate A) for lemonade-updater.
+"""Host-side and docker build primitives (Gate A + Gate B).
 
-Per CONTEXT.md and the slice-008 spec, Gate A is the **host** build
-(``cmake --build``) — a fast check that runs after conflict
-resolution and before the slow docker-based Gate B (slice 009). Gate
-A does NOT build an image, tag, or deploy anything; it just confirms
-the resolved working tree still compiles.
+Per CONTEXT.md, the two-stage build splits:
+
+- Stage 1 / Gate A (slice 008): a fast ``cmake --build`` on the host,
+  run after conflict resolution and before Gate B. Confirms the
+  resolved working tree still compiles.
+- Stage 2 / Gate B (slice 009): a slow ``docker build`` that produces
+  ``lemonade:<git-sha>``, followed by a sanity-check
+  (``docker run --rm lemonade:<sha> lemond --help``) that confirms
+  the embedded ``lemond`` binary is invocable.
+
+Neither stage deploys the image; Gate C (compose-up + smoke tests) is
+slice 010.
 
 Public surface:
 
 - :class:`BuildResult` — Pydantic model carrying the result of one
-  :func:`host_build` invocation: exit code, duration, last 50 lines
-  of stderr, and a free-form ``notes`` field.
+  :func:`host_build` or :func:`docker_build` invocation: exit code,
+  duration, last 50 lines of stderr, and a free-form ``notes`` field.
 - :func:`host_build` — runs ``cmake --build build`` from the Fork's
   root. If the build directory is absent (the common case before
   the first cmake configure pass), the function returns a synthetic
   ``BuildResult(exit_code=0, notes="build directory not present;
   skipping")`` so the orchestrator can carry on without actually
   invoking cmake.
+- :func:`docker_build` — runs ``docker build -t lemonade:<sha> .``
+  where ``<sha>`` is ``git rev-parse HEAD`` of the Fork. Returns
+  the same :class:`BuildResult` shape.
+- :func:`binary_sanity` — runs ``docker run --rm <image> lemond --help``
+  and returns ``True`` iff the exit code is 0.
 """
 
 from __future__ import annotations
@@ -130,4 +142,96 @@ def host_build(repo_path: Path) -> BuildResult:
     )
 
 
-__all__ = ["BuildResult", "host_build"]
+def _git_head_sha(repo_path: Path) -> str:
+    """Return the full SHA at ``HEAD`` of ``repo_path``.
+
+    Used by :func:`docker_build` to derive the versioned tag
+    ``lemonade:<sha>`` from the working copy's current HEAD.
+
+    Raises:
+        subprocess.CalledProcessError-like: bubbles the underlying
+            ``git rev-parse`` stderr/stdout in a runtime error if the
+            subprocess exits non-zero (caller decides what to do).
+    """
+    proc = subprocess.run(  # noqa: S603 -- controlled git call
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Surface as a generic OSError-equivalent -- callers (tests,
+        # orchestrator) treat this as Gate B failure.
+        msg = (
+            f"git rev-parse HEAD failed in {repo_path}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+        raise RuntimeError(msg)
+    return proc.stdout.strip()
+
+
+def docker_build(repo_path: Path) -> BuildResult:
+    """Run Gate B's docker build (``docker build -t lemonade:<sha> .``).
+
+    The versioned tag uses the SHA at ``HEAD`` of ``repo_path`` (via
+    ``git rev-parse HEAD``). The build is invoked with ``cwd=repo_path``
+    so the Docker context is the Fork root.
+
+    Args:
+        repo_path: The Fork's working-copy root.
+
+    Returns:
+        A :class:`BuildResult`. ``exit_code == 0`` on a successful
+        docker build; non-zero on failure or if the git SHA cannot
+        be resolved.
+    """
+    try:
+        sha = _git_head_sha(repo_path)
+    except RuntimeError as exc:
+        return BuildResult(
+            exit_code=1,
+            duration_seconds=0.0,
+            last_stderr_lines=[str(exc)],
+            notes="git rev-parse HEAD failed",
+        )
+
+    start = time.monotonic()
+    proc = _run_subprocess(
+        ["docker", "build", "-t", f"lemonade:{sha}", "."],
+        cwd=repo_path,
+    )
+    duration = round(time.monotonic() - start, 3)
+
+    return BuildResult(
+        exit_code=proc.returncode,
+        duration_seconds=duration,
+        last_stderr_lines=_tail_lines(proc.stderr or "", _STDERR_TAIL_LINES),
+        notes=None,
+    )
+
+
+def binary_sanity(image: str) -> bool:
+    """Run ``docker run --rm <image> lemond --help`` and return its success.
+
+    This is the second half of Gate B: after ``docker_build`` produces
+    ``lemonade:<sha>``, the agent sanity-checks the embedded ``lemond``
+    binary by asking it for its own help text. A non-zero exit
+    indicates the image is broken (binary missing, library
+    unresolved, etc.) and the orchestrator treats that as Gate B
+    failure.
+
+    Args:
+        image: The image tag (e.g. ``"lemonade:abc1234"``).
+
+    Returns:
+        ``True`` iff the docker run exits 0.
+    """
+    proc = _run_subprocess(
+        ["docker", "run", "--rm", image, "lemond", "--help"],
+        cwd=Path("."),
+    )
+    return proc.returncode == 0
+
+
+__all__ = ["BuildResult", "binary_sanity", "docker_build", "host_build"]

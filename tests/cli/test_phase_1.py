@@ -142,14 +142,49 @@ _real_subprocess_run = subprocess.run
 
 
 def _passthrough_subprocess(cmd: list[str], *args: Any, **kwargs: Any) -> _SubprocessResult:
-    """Run git/docker for real, mock only the cmake build invocation.
+    """Run git for real, mock cmake + docker (non-gated test suite).
 
     Captures the real ``subprocess.run`` at import time so the
     passthrough does not recurse into itself when ``subprocess.run``
     is patched globally in tests.
+
+    Mocks:
+    - ``cmake`` -> exit 0 (Gate A is "skipped" on no build dir, but if
+      a build dir exists we still want this passthrough to work).
+    - ``docker build`` -> exit 0, the image "exists" with a fake SHA.
+    - ``docker inspect lemonade:current`` -> returns the fake SHA.
+    - ``docker tag`` -> exit 0 (re-tag is a no-op for the test).
+    - ``docker images`` -> empty (nothing to prune).
     """
     if cmd[:1] == ["cmake"]:
         return _fake_completed(returncode=0, stdout="cmake ok\n", stderr="")
+    if cmd[:1] == ["docker"]:
+        # Slice 009: docker-build / binary-sanity / image-tagging.
+        if cmd[1] == "build":
+            return _fake_completed(
+                returncode=0,
+                stdout="mocking docker build\n",
+                stderr="",
+            )
+        if cmd[1] == "run":
+            # `docker run --rm <image> lemond --help` for binary_sanity.
+            return _fake_completed(returncode=0, stdout="lemond --help\n", stderr="")
+        if cmd[1] == "inspect":
+            # Return the versioned-tag SHA we used so current_image_sha
+            # resolves to a stable string.
+            return _fake_completed(
+                returncode=0,
+                stdout="sha256:deadbeefcafe\n",
+                stderr="",
+            )
+        if cmd[1] == "tag":
+            return _fake_completed(returncode=0)
+        if cmd[1] == "images":
+            return _fake_completed(returncode=0, stdout="")
+        if cmd[1] == "rmi":
+            return _fake_completed(returncode=0)
+        # Unknown docker subcommand: fail loudly so test bugs surface.
+        return _fake_completed(returncode=1, stderr=f"unexpected docker cmd: {cmd}")
     # Pass through to real subprocess.run (not the patched name).
     return cast(_SubprocessResult, _real_subprocess_run(cmd, *args, **kwargs))  # noqa: S603 -- test passthrough
 
@@ -195,13 +230,19 @@ def test_clean_rebase_exits_0(tmp_path: Path) -> None:
     # A row was written with outcome=success.
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
-            "SELECT outcome, failure_stage, upstream_sha_after FROM runs ORDER BY id ASC"
+            "SELECT outcome, failure_stage, upstream_sha_after, image_sha_after "
+            "FROM runs ORDER BY id ASC"
         ).fetchall()
     assert len(rows) == 1
-    outcome, failure_stage, upstream_after = rows[0]
+    outcome, failure_stage, upstream_after, image_sha_after = rows[0]
     assert outcome == "success"
     assert failure_stage is None
     assert upstream_after  # recorded
+    # Slice 009: Gate B ran and tagged lemonade:current; image_sha_after
+    # recorded on the row.
+    assert (
+        image_sha_after == "sha256:deadbeefcafe"
+    ), f"image_sha_after should be the mock docker Id; got {image_sha_after!r}"
 
     # Events emitted in order: fetch_upstream, capture_backup, start_rebase,
     # host_build, record_run, executed.
@@ -211,6 +252,10 @@ def test_clean_rebase_exits_0(tmp_path: Path) -> None:
     assert "capture_backup" in event_names, f"events={event_names}"
     assert "start_rebase" in event_names, f"events={event_names}"
     assert "host_build" in event_names, f"events={event_names}"
+    assert "docker_build" in event_names, f"events={event_names}"
+    assert "binary_sanity" in event_names, f"events={event_names}"
+    assert "tag_current" in event_names, f"events={event_names}"
+    assert "prune_old" in event_names, f"events={event_names}"
     assert "record_run" in event_names, f"events={event_names}"
     assert "executed" in event_names, f"events={event_names}"
 
