@@ -2,11 +2,16 @@
 date: 2026-06-20
 sequence: 003
 slug: test-fixture-make-fixture-script
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+commit: 05d2b08566a1b142000cb2dada358d9c4027bb9a
 ---
 
-# Test fixture: `make_fixture.py` + reproducibility tests
+# Test fixture: make_fixture.py + reproducibility tests — IMPLEMENTED
+
+## Implementation status
+
+**Completed in commit `05d2b08` on `main`.** TDD vertical slice: 16/16 non-network tests passing + 1 network-gated reproducibility test (skipped by default, enabled with `FIXTURE_NETWORK_TESTS=1`). All 5 conflict archetypes planted: textual-overlap, rename, delete-vs-modify, add-vs-add, build-flag-change. ruff + pyright strict + pre-commit all green.
 
 ## Parent
 
