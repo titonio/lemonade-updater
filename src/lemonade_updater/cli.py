@@ -13,11 +13,19 @@ Slice 004 wires three subcommands:
 - ``dry-run``   — same as ``run`` but stops after the upstream check
                   and never writes to state.db. ``--verbose`` also
                   prints what would happen on a real run.
+
+Slice 006 extends ``dry-run`` with a non-destructive rebase conflict
+probe: when upstream has moved, ``dry-run`` performs
+``git rebase --merge --no-commit <upstream_sha>`` against the fork,
+classifies the outcome, and immediately aborts the rebase so state is
+unchanged. The result is reported as ``would_rebase=true/false`` and
+``would_conflict=true/false`` fields on the ``event=dry_run`` payload.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -169,7 +177,41 @@ def _do_run(
             click.echo("would run: nothing to do (upstream unchanged)")
         return
 
-    # Upstream has moved (or no prior success) — execute (slice-004 stub).
+    # Upstream has moved (or no prior success). Compute would_rebase /
+    # would_conflict by running a no-commit rebase probe.
+    would_rebase = True
+    would_conflict = False
+    if dry:
+        # Non-destructive probe: `git rebase --merge --no-commit <up>`,
+        # classify, then always abort so the fork is unchanged.
+        probe = subprocess.run(  # noqa: S603 -- controlled git call
+            ["git", "rebase", "--merge", "--no-commit", upstream_sha],
+            cwd=config.lemonade_repo_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        try:
+            combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
+            if "CONFLICT (" in combined or "could not apply" in combined:
+                would_conflict = True
+            elif probe.returncode == 0:
+                # Clean or fast-forward / up-to-date — read the message
+                # to disambiguate, but the would_conflict signal is
+                # already false. Stay defensive: only flip would_rebase
+                # off if we explicitly see an "up to date" message.
+                if "is up to date." in combined or "Already up to date." in combined:
+                    would_rebase = False
+        finally:
+            # Always abort so the fork's HEAD is unchanged.
+            subprocess.run(  # noqa: S603 -- controlled git call
+                ["git", "rebase", "--abort"],
+                cwd=config.lemonade_repo_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
     # On a dry run, emit event=dry_run so log consumers can distinguish.
     if dry:
         log.emit(
@@ -177,6 +219,8 @@ def _do_run(
             level="info",
             upstream_sha_before=last_successful or "-",
             upstream_sha_after=upstream_sha,
+            would_rebase=would_rebase,
+            would_conflict=would_conflict,
         )
     else:
         log.emit(
@@ -188,6 +232,8 @@ def _do_run(
 
     if verbose:
         click.echo(f"would rebase {config.lemonade_rebase_branch} onto {upstream_sha[:7]}")
+        if dry and would_conflict:
+            click.echo("would conflict: rebase would pause with unresolved markers")
         click.echo("would run: cmake --build build  (host build, gate A)")
         click.echo(f"would run: docker build -t lemonade:{upstream_sha[:7]} .  (gate B)")
         click.echo("would run: docker compose up -d  (gate C)")

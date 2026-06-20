@@ -12,11 +12,14 @@ Slice 005 adds the image-tag primitives the rollback path uses:
 here so the backup + rollback machinery has a single import surface
 beyond ``backup.py`` proper.
 
-Slice 008 will add the rebase helpers.
+Slice 006 adds the rebase orchestration primitives:
+``current_head``, ``start_rebase`` (with outcome detection),
+``abort_rebase`` (idempotent), ``conflicted_files``.
 """
 
 from __future__ import annotations
 
+import enum
 import subprocess
 from pathlib import Path
 
@@ -199,10 +202,178 @@ def previous_image_sha() -> str | None:
     return newest
 
 
+# -- Rebase orchestration (slice 006) ------------------------------------------
+#
+# ``start_rebase`` runs ``git rebase`` against the supplied upstream SHA
+# and reports back which of the four canonical outcomes occurred:
+#
+#   * UP_TO_DATE   — fork HEAD is already at upstream; rebase was a no-op.
+#   * FAST_FORWARD — upstream moved but no local commits needed replaying;
+#                    HEAD simply advanced.
+#   * CLEAN        — upstream moved AND local commits were reapplied
+#                    without conflict.
+#   * CONFLICT     — replay paused with unresolved conflict markers;
+#                    ``conflicted_files`` lists the offending paths.
+#
+# ``abort_rebase`` is idempotent: it never raises even when no rebase is
+# in progress. ``conflicted_files`` lists paths reported as unmerged by
+# ``git diff --name-only --diff-filter=U``. ``current_head`` is the
+# trivial ``git rev-parse HEAD``.
+
+
+class RebaseOutcome(enum.Enum):
+    """Outcome of a :func:`start_rebase` invocation.
+
+    Values are spelled exactly as documented in slice 006.
+    """
+
+    UP_TO_DATE = enum.auto()
+    FAST_FORWARD = enum.auto()
+    CLEAN = enum.auto()
+    CONFLICT = enum.auto()
+
+
+def current_head(repo: Path) -> str:
+    """Return the SHA at ``HEAD`` of the Fork.
+
+    Args:
+        repo: Filesystem path to the Fork (a git working copy).
+
+    Returns:
+        The full SHA of ``HEAD``.
+
+    Raises:
+        GitError: If ``git rev-parse HEAD`` fails.
+    """
+    proc = _run_git(repo, "rev-parse", "HEAD")
+    if proc.returncode != 0:
+        raise GitError(
+            f"git rev-parse HEAD failed in {repo}: " f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return proc.stdout.strip()
+
+
+def start_rebase(repo: Path, upstream_sha: str) -> RebaseOutcome:
+    """Rebase the Fork's current branch onto ``upstream_sha``.
+
+    The rebase is performed by ``git rebase <upstream_sha>`` and the
+    return code + stdout/stderr are inspected to classify the outcome
+    into one of the four :class:`RebaseOutcome` values.
+
+    Args:
+        repo: Filesystem path to the Fork (a git working copy).
+        upstream_sha: The full upstream SHA to rebase onto.
+
+    Returns:
+        The :class:`RebaseOutcome` describing what happened.
+
+    Raises:
+        GitError: If ``git rev-parse`` or ``git rebase`` fails for a
+            reason other than a normal conflict.
+    """
+    head_before = current_head(repo)
+
+    proc = _run_git(repo, "rebase", upstream_sha)
+    head_after = current_head(repo)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+    if proc.returncode == 0:
+        # Distinguish UP_TO_DATE / FAST_FORWARD / CLEAN from success message.
+        if "Already up to date." in combined or "is up to date." in combined:
+            return RebaseOutcome.UP_TO_DATE
+        if head_after == upstream_sha and head_after == head_before:
+            # HEAD didn't move at all — fast-forward from identical SHA.
+            return RebaseOutcome.UP_TO_DATE
+        if head_after == upstream_sha:
+            # HEAD advanced exactly to upstream — no local commits to replay.
+            return RebaseOutcome.FAST_FORWARD
+        # HEAD advanced AND local commits were replayed successfully.
+        return RebaseOutcome.CLEAN
+
+    # Non-zero exit. Conflicts return RebaseOutcome.CONFLICT (callers
+    # decide whether to abort or drive LLM resolution). Anything else
+    # is an opaque GitError.
+    if _looks_like_conflict(combined):
+        return RebaseOutcome.CONFLICT
+
+    raise GitError(
+        f"git rebase {upstream_sha} failed in {repo}: "
+        f"{proc.stderr.strip() or proc.stdout.strip()}"
+    )
+
+
+def _looks_like_conflict(text: str) -> bool:
+    """Return True if ``text`` looks like a rebase-conflict report.
+
+    Git emits phrases like ``CONFLICT (content): Merge conflict in <file>``
+    or ``error: could not apply <sha>...`` on a rebase pause. We use a
+    small whitelist to avoid misclassifying unrelated errors.
+    """
+    markers = (
+        "CONFLICT (",
+        "could not apply",
+        "Resolve all conflicts manually",
+    )
+    return any(marker in text for marker in markers)
+
+
+def abort_rebase(repo: Path) -> None:
+    """Abort an in-progress rebase; idempotent.
+
+    Safe to call when no rebase is in progress — the function never
+    raises. Detection is delegated to ``git rebase --abort``: when no
+    rebase is in progress, git exits with 128 ("No rebase in progress?")
+    and we swallow that specific case.
+
+    Args:
+        repo: Filesystem path to the Fork (a git working copy).
+    """
+    proc = _run_git(repo, "rebase", "--abort")
+    if proc.returncode == 0:
+        return
+    combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    if "No rebase in progress" in combined or "no rebase in progress" in combined.lower():
+        # Already clean — that's the documented idempotent behaviour.
+        return
+    # Anything else is a real failure.
+    raise GitError(
+        f"git rebase --abort failed in {repo}: " f"{proc.stderr.strip() or proc.stdout.strip()}"
+    )
+
+
+def conflicted_files(repo: Path) -> list[Path]:
+    """List the paths with unresolved conflict markers.
+
+    Uses ``git diff --name-only --diff-filter=U`` which lists files
+    whose merge state is ``U`` (unmerged). Paths are returned absolute
+    (rooted at ``repo``).
+
+    Args:
+        repo: Filesystem path to the Fork (a git working copy).
+
+    Returns:
+        A list of absolute :class:`Path` objects; empty when no rebase
+        conflict is in progress.
+    """
+    proc = _run_git(repo, "diff", "--name-only", "--diff-filter=U")
+    if proc.returncode != 0:
+        raise GitError(
+            f"git diff --name-only --diff-filter=U failed in {repo}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    names = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [Path(repo / name).resolve() for name in names]
+
+
 __all__ = [
+    "RebaseOutcome",
+    "abort_rebase",
+    "conflicted_files",
+    "current_head",
     "fetch_upstream",
-    "tag_image",
     "list_retained_images",
-    "prune_images",
     "previous_image_sha",
+    "prune_images",
+    "start_rebase",
+    "tag_image",
 ]
