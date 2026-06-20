@@ -1,0 +1,160 @@
+"""SQLite-backed persistence for lemonade-updater Runs.
+
+A Run is a single execution of the CLI (manual or by cron). Each Run
+produces one row in the ``runs`` table recording the outcome of the
+Rebase, the SHA values before/after, and Conflict resolution metrics.
+
+Per CONTEXT.md, all persistence lives in state.db; the agent is
+otherwise stateless between Runs. The schema is fixed by the PRD and
+is created idempotently by :func:`init_db`. :func:`record_run` writes
+one row atomically (single transaction, single statement).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+# Default state.db lives in the cwd. Overridable per-call for tests.
+DEFAULT_DB_PATH = Path("./state.db")
+
+# Outcome values written to runs.outcome.
+OUTCOME_SUCCESS = "success"
+OUTCOME_FAILED = "failed"
+OUTCOME_ABORTED = "aborted"
+
+# Failure-stage values written to runs.failure_stage. May be NULL when
+# the Run succeeded or was aborted before any stage produced output.
+FAILURE_STAGE_REBASE = "rebase"
+FAILURE_STAGE_GATE_A = "gate_a"
+FAILURE_STAGE_GATE_B = "gate_b"
+FAILURE_STAGE_GATE_C = "gate_c"
+FAILURE_STAGE_ROLLBACK = "rollback"
+
+# Columns documented in the PRD for the runs table. The order here is
+# the on-disk column order; ``record_run`` inserts by name.
+_RUNS_COLUMNS: tuple[str, ...] = (
+    "id",
+    "started_at",
+    "finished_at",
+    "outcome",
+    "failure_stage",
+    "upstream_sha_before",
+    "upstream_sha_after",
+    "image_sha_before",
+    "image_sha_after",
+    "rebase_commits",
+    "conflicts_total",
+    "conflicts_resolved_by_llm",
+    "llm_calls",
+    "notes",
+)
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS runs (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at              TEXT    NOT NULL,
+    finished_at             TEXT,
+    outcome                 TEXT    NOT NULL,
+    failure_stage           TEXT,
+    upstream_sha_before     TEXT,
+    upstream_sha_after      TEXT,
+    image_sha_before        TEXT,
+    image_sha_after         TEXT,
+    rebase_commits          INTEGER NOT NULL DEFAULT 0,
+    conflicts_total         INTEGER NOT NULL DEFAULT 0,
+    conflicts_resolved_by_llm INTEGER NOT NULL DEFAULT 0,
+    llm_calls               INTEGER NOT NULL DEFAULT 0,
+    notes                   TEXT
+)
+"""
+
+
+def init_db(path: Path = DEFAULT_DB_PATH) -> None:
+    """Create the runs schema at ``path`` if it does not already exist.
+
+    Idempotent: calling this on an already-initialised database is a
+    no-op (uses ``CREATE TABLE IF NOT EXISTS``).
+
+    Args:
+        path: Path to the SQLite database file. Parent directories
+            are created if missing. Defaults to ``./state.db``.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as conn:
+        conn.executescript(_DDL)
+        conn.commit()
+
+
+def record_run(
+    path: Path,
+    *,
+    started_at: str,
+    outcome: str,
+    finished_at: str | None = None,
+    failure_stage: str | None = None,
+    upstream_sha_before: str | None = None,
+    upstream_sha_after: str | None = None,
+    image_sha_before: str | None = None,
+    image_sha_after: str | None = None,
+    rebase_commits: int = 0,
+    conflicts_total: int = 0,
+    conflicts_resolved_by_llm: int = 0,
+    llm_calls: int = 0,
+    notes: str | None = None,
+) -> int:
+    """Insert one row into the ``runs`` table atomically.
+
+    A single INSERT statement runs inside an implicit transaction; if
+    the statement fails, no row is left behind. Returns the new row's
+    ``id``.
+
+    Args:
+        path: SQLite database file. Schema is created if absent.
+        started_at: ISO-8601 timestamp marking Run start (required).
+        outcome: One of ``OUTCOME_SUCCESS``, ``OUTCOME_FAILED``,
+            ``OUTCOME_ABORTED``.
+        finished_at: ISO-8601 timestamp marking Run end (optional).
+        failure_stage: Which stage failed (if any).
+        upstream_sha_before: Upstream HEAD before the Rebase.
+        upstream_sha_after: Upstream HEAD after the Rebase.
+        image_sha_before: Versioned tag of the running image before.
+        image_sha_after: Versioned tag of the built image after.
+        rebase_commits: Number of upstream commits applied.
+        conflicts_total: Total conflicts produced by the Rebase.
+        conflicts_resolved_by_llm: Conflicts resolved by the LLM.
+        llm_calls: Total LLM tool calls during the Run.
+        notes: Free-form operator notes.
+
+    Returns:
+        The autoincrement ``id`` of the newly inserted Run row.
+    """
+    init_db(path)
+
+    fields: dict[str, Any] = {
+        "started_at": started_at,
+        "outcome": outcome,
+        "finished_at": finished_at,
+        "failure_stage": failure_stage,
+        "upstream_sha_before": upstream_sha_before,
+        "upstream_sha_after": upstream_sha_after,
+        "image_sha_before": image_sha_before,
+        "image_sha_after": image_sha_after,
+        "rebase_commits": rebase_commits,
+        "conflicts_total": conflicts_total,
+        "conflicts_resolved_by_llm": conflicts_resolved_by_llm,
+        "llm_calls": llm_calls,
+        "notes": notes,
+    }
+
+    columns = ", ".join(_RUNS_COLUMNS[1:])  # skip auto 'id'
+    placeholders = ", ".join(f":{name}" for name in _RUNS_COLUMNS[1:])
+    sql = f"INSERT INTO runs ({columns}) VALUES ({placeholders})"
+
+    with sqlite3.connect(path) as conn:
+        cur = conn.execute(sql, fields)
+        conn.commit()
+        last_rowid: int | None = cur.lastrowid
+        assert last_rowid is not None, "INSERT into autoincrement column must return id"
+        return last_rowid

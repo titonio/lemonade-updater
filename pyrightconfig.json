@@ -1,0 +1,5 @@
+{
+  "typeCheckingMode": "strict",
+  "useLibraryCodeForTypes": true,
+  "include": ["src"]
+}
