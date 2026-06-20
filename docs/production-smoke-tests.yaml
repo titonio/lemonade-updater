@@ -1,0 +1,20 @@
+- name: live-probe
+  method: GET
+  path: /live
+  headers: {}
+  body: {}
+  expected_status: 200
+  timeout_seconds: 5.0
+- name: chat-completions-tiny
+  method: POST
+  path: /v1/chat/completions
+  headers:
+    Content-Type: application/json
+  body:
+    model: llama-3.2-1b-instruct
+    messages:
+      - role: user
+        content: hi
+    max_tokens: 1
+  expected_status: 200
+  timeout_seconds: 10.0

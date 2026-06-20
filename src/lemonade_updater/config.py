@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import configparser
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -31,6 +32,15 @@ DEFAULT_COMPOSE_FILE = Path("compose.yaml")
 
 # Default base URL the smoke runner probes.
 DEFAULT_SMOKE_BASE_URL = "http://localhost:13305"
+
+# Slice 012: profile mode is documentation/intent only. ``fixture``
+# targets the local test fixture under ``fixtures/lemonade/``;
+# ``production`` targets the operator's real fork. The orchestrator
+# does not branch on the value -- it just records intent so the
+# operator can grep config.ini and know which profile a deployment
+# is using.
+ProfileMode = Literal["fixture", "production"]
+DEFAULT_MODE: ProfileMode = "fixture"
 
 
 class Config(BaseModel):
@@ -47,6 +57,10 @@ class Config(BaseModel):
             against ``lemonade_repo_path``.
         smoke_base_url: Base URL for the Gate C smoke runner
             (e.g. ``http://localhost:13305``).
+        mode: Profile mode (``"fixture"`` or ``"production"``). The
+            orchestrator does not branch on this -- it documents
+            operator intent only. Defaults to ``"fixture"`` for
+            safety.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -55,6 +69,7 @@ class Config(BaseModel):
     lemonade_rebase_branch: str
     compose_file: Path = DEFAULT_COMPOSE_FILE
     smoke_base_url: str = DEFAULT_SMOKE_BASE_URL
+    mode: ProfileMode = DEFAULT_MODE
 
 
 def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
@@ -125,9 +140,20 @@ def load_config(path: Path) -> Config:
         if raw:
             smoke_base_url = raw
 
+    # Slice 012: profile mode (fixture/production). Default fixture for
+    # safety. Invalid values are caught by pydantic on the next line
+    # and surface as a ``ValidationError`` (which the CLI converts to
+    # a ``ConfigError``-shaped message and exits 1).
+    mode: ProfileMode = DEFAULT_MODE
+    if parser.has_section("profile") and parser.has_option("profile", "mode"):
+        raw = parser.get("profile", "mode").strip()
+        if raw:
+            mode = raw  # type: ignore[assignment] -- validated by pydantic below
+
     return Config(
         lemonade_repo_path=repo_path,
         lemonade_rebase_branch=branch,
         compose_file=compose_file,
         smoke_base_url=smoke_base_url,
+        mode=mode,
     )

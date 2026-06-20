@@ -1,4 +1,4 @@
-"""End-to-end Phase 1 rebase loop (slice 008 + slice 009 + slice 010).
+"""End-to-end Phase 1 rebase loop (slice 008 + slice 009 + slice 010 + slice 012).
 
 Wires the primitives from slices 5/6/7/9/10 into the ``run`` workflow:
 
@@ -16,6 +16,10 @@ Wires the primitives from slices 5/6/7/9/10 into the ``run`` workflow:
      ``tag_current(<previous_sha>)`` + ``compose_up`` retry).
   8. ``record_run`` row in state.db (with ``image_sha_after`` from
      Gate B).
+  9. (Slice 012) Write the operator-facing summary line at the TOP of
+     the run log (BEFORE any JSON events). When ``run_log_path`` is
+     provided, also persist a copy of the full run log to disk so the
+     ``log`` subcommand can grep it later.
 
 The orchestrator is split out of :mod:`lemonade_updater.cli` so tests
 can drive it directly without going through Click. The CLI command
@@ -31,6 +35,8 @@ or ``rollback`` if the rollback itself failed).
 
 from __future__ import annotations
 
+import io
+import json
 import re
 import subprocess
 import time
@@ -75,6 +81,143 @@ DEFAULT_LLM_MODEL = "gpt-4o-mini"
 
 # Per-conflict tool-call budget per CONTEXT.md.
 DEFAULT_TOOL_CALL_BUDGET = 15
+
+
+def _build_summary_line(
+    outcome: RunOutcome,
+    started_at_dt: datetime,
+    *,
+    run_id: int = 0,
+) -> str:
+    """Render the operator-facing summary line from a ``RunOutcome``.
+
+    Pure function -- no side effects, no I/O. The caller (typically
+    :class:`_RunLogCapture`) is responsible for writing the result.
+
+    Args:
+        outcome: The final :class:`RunOutcome` returned by the body.
+        started_at_dt: The datetime the workflow started. Used for
+            both the timestamp and the duration calculation.
+        run_id: The state.db ``runs.id`` written by ``record_run``;
+            0 when the run did not write a row (e.g. upstream
+            short-circuit).
+    """
+    duration = max(0, int((datetime.now(UTC) - started_at_dt).total_seconds()))
+    image = outcome.image_sha_after
+    if image is not None and len(image) > 7:
+        # Use a stable 12-char short form for sha256:... (operator
+        # only needs "is it the same image as last time?").
+        if image.startswith("sha256:"):
+            image = image[len("sha256:") :][:12]
+        else:
+            image = image[:7]
+    return log.format_summary_line(
+        ts=started_at_dt,
+        run_id=run_id,
+        outcome=outcome.outcome,
+        stage=outcome.failure_stage,
+        upstream=outcome.upstream_sha_after,
+        image=image,
+        duration_seconds=duration,
+    )
+
+
+# ---------------------------------------------------------------------
+# Run-log capture (slice 012)
+# ---------------------------------------------------------------------
+
+
+class _RunLogCapture:
+    """Capture ``log.emit`` output so the orchestrator can prepend a
+    summary line at the top of the run log.
+
+    The summary line must be the FIRST non-empty line of the run log
+    (before any JSON events) so operators can grep ``^20`` a directory
+    of logs without parsing JSON. To do that, we redirect the
+    JSON-lines sink into a buffer for the duration of the workflow,
+    then on context exit write ``[summary_line]\\n[buffered events]``
+    to stdout (and to the per-run log file when ``run_log_path`` is
+    provided).
+
+    Use as a context manager around the orchestrator's body. The
+    body MUST call :meth:`set_summary_line` before returning; if it
+    does not, only the buffered events are written (preserving the
+    pre-slice-012 behaviour for direct callers like tests).
+
+    The capture is restored on exception, and the buffered events
+    are still flushed so a partial log is preserved.
+    """
+
+    def __init__(self, *, run_log_path: Path | None = None) -> None:
+        self._buffer = io.StringIO()
+        self._emit_orig = None
+        self._summary_line: str | None = None
+        self._run_log_path = run_log_path
+        self._flushed = False
+
+    def __enter__(self) -> _RunLogCapture:
+        # Replace the module-level ``log.emit`` with a capture-only
+        # function. Callers within the workflow that import
+        # ``lemonade_updater.log`` and call ``log.emit`` go through
+        # this module attribute -- we mutate it in place so existing
+        # code keeps working without rewiring imports.
+        self._emit_orig = log.emit
+        reserved = set(log.FIELD_RESERVED)
+
+        def _capturing_emit(event: str, *, level: str = "info", **fields: object) -> None:
+            collision = reserved & fields.keys()
+            if collision:
+                raise ValueError(
+                    f"log.emit() received reserved field names as kwargs: {sorted(collision)}"
+                )
+            record: dict[str, object] = {
+                "ts": datetime.now(UTC).isoformat(),
+                "level": level,
+                "event": event,
+            }
+            record.update(fields)
+            self._buffer.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n")
+
+        log.emit = _capturing_emit  # type: ignore[assignment]
+        return self
+
+    def set_summary_line(self, line: str) -> None:
+        """Set the operator-facing summary line to be written FIRST.
+
+        The body of the workflow calls this once with the summary
+        line built from the final ``RunOutcome``. If the body
+        raises before calling this, the buffered events are still
+        flushed (no summary line, no error).
+        """
+        self._summary_line = line
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        # Always restore the real ``log.emit`` even on exception.
+        if self._emit_orig is not None:
+            log.emit = self._emit_orig  # type: ignore[assignment]
+        # Flush: write summary (if any) + buffered events to stdout
+        # and the per-run log file. The order is summary first, then
+        # events, with a single newline between them.
+        if not self._flushed:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self._flushed:
+            return
+        self._flushed = True
+        import sys as _sys
+
+        events = self._buffer.getvalue()
+        if self._summary_line is not None:
+            out = self._summary_line + "\n" + events
+        else:
+            out = events
+        if out:
+            _sys.stdout.write(out)
+            _sys.stdout.flush()
+        if self._run_log_path is not None and out:
+            self._run_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._run_log_path.write_text(out, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------
@@ -322,7 +465,7 @@ def _stage_and_continue(repo_path: Path, resolved_path: Path, resolved_content: 
     )
     if add_proc.returncode != 0:
         raise GitError(
-            f"git add {rel} failed: " f"{add_proc.stderr.strip() or add_proc.stdout.strip()}"
+            f"git add {rel} failed: {add_proc.stderr.strip() or add_proc.stdout.strip()}"
         )
     cont_proc = subprocess.run(  # noqa: S603 -- controlled git call
         ["git", "-c", "core.editor=true", "rebase", "--continue"],
@@ -354,8 +497,7 @@ def _stage_and_continue(repo_path: Path, resolved_path: Path, resolved_content: 
             # loop through the next conflicted file or abort.
             return
         raise GitError(
-            f"git rebase --continue failed: "
-            f"{cont_proc.stderr.strip() or cont_proc.stdout.strip()}"
+            f"git rebase --continue failed: {cont_proc.stderr.strip() or cont_proc.stdout.strip()}"
         )
 
 
@@ -769,6 +911,7 @@ def run_workflow(
     db_path: Path,
     *,
     resolution_config: ResolutionConfig | None = None,
+    run_log_path: Path | None = None,
 ) -> RunOutcome:
     """End-to-end Phase 1 rebase loop.
 
@@ -784,13 +927,19 @@ def run_workflow(
             (tests pass a tiny-budget config to exercise the
             budget-exhausted path). Defaults to a 15-tool-call /
             3-attempt budget.
+        run_log_path: Optional path to a per-run log file. When
+            provided, the orchestrator writes a copy of the full
+            run log (operator summary line first, then JSON events)
+            to that file. When ``None`` (the default for direct
+            test callers), the run log is written only to stdout.
 
     Returns:
         A :class:`RunOutcome` capturing exit code, outcome, and
         failure stage. The orchestrator always writes a row to
         state.db before returning, even on failure.
     """
-    started_at = datetime.now(UTC).isoformat()
+    started_at_dt = datetime.now(UTC)
+    started_at = started_at_dt.isoformat()
     if resolution_config is None:
         resolution_config = ResolutionConfig(
             llm_model=DEFAULT_LLM_MODEL,
@@ -798,11 +947,73 @@ def run_workflow(
             max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
         )
 
+    # Slice 012: capture every ``log.emit`` call into a buffer so
+    # the run log can be flushed at the end with the operator-facing
+    # summary line written FIRST. The capture is restored on
+    # exception; the buffered events are still flushed (so a
+    # partial log is preserved on crash).
+    with _RunLogCapture(run_log_path=run_log_path) as cap:
+        outcome = _run_workflow_body(
+            config=config,
+            db_path=db_path,
+            started_at_dt=started_at_dt,
+            started_at=started_at,
+            resolution_config=resolution_config,
+            cap=cap,
+        )
+    return outcome
+
+
+def _run_workflow_body(
+    *,
+    config: Config,
+    db_path: Path,
+    started_at_dt: datetime,
+    started_at: str,
+    resolution_config: ResolutionConfig,
+    cap: _RunLogCapture,
+) -> RunOutcome:
+    """Body of :func:`run_workflow` -- the actual rebase pipeline.
+
+    Split out so the parent function can wrap the body with a
+    :class:`_RunLogCapture` (slice 012: prepend the operator-facing
+    summary line to the run log). The body is otherwise the same
+    pipeline that shipped in slice 011.
+
+    At every return point, this helper calls
+    :meth:`_RunLogCapture.set_summary_line` with the canonical
+    summary line built from the final :class:`RunOutcome`, so the
+    parent can flush ``[summary] + [events]`` in that order.
+    """
     notes_acc: list[str] = []
     rebase_commits = 0
     conflicts_total = 0
     conflicts_resolved_by_llm = 0
     llm_calls = 0
+
+    def _finalize(o: RunOutcome) -> RunOutcome:
+        """Set the summary line on the capture, return ``o`` unchanged.
+
+        Looks up the state.db ``runs.id`` that was just written (or
+        0 if the run short-circuited and did not write a row).
+        """
+        import sqlite3 as _sqlite3
+
+        # The run id is the most-recently-inserted row's id; record_run
+        # has already executed for every non-short-circuit branch.
+        run_id = 0
+        try:
+            with _sqlite3.connect(db_path) as conn:
+                row = conn.execute(
+                    "SELECT id FROM runs WHERE started_at = ? ORDER BY id DESC LIMIT 1",
+                    (started_at,),
+                ).fetchone()
+                if row is not None:
+                    run_id = int(row[0])
+        except Exception:  # noqa: BLE001 -- best-effort lookup
+            run_id = 0
+        cap.set_summary_line(_build_summary_line(o, started_at_dt, run_id=run_id))
+        return o
 
     # 1. fetch upstream
     upstream_sha = git_ops.fetch_upstream(config.lemonade_repo_path)
@@ -818,13 +1029,15 @@ def run_workflow(
             upstream_sha=upstream_sha,
             last_successful_sha=last_successful,
         )
-        return RunOutcome(
-            exit_code=0,
-            outcome=state.OUTCOME_SUCCESS,
-            failure_stage=None,
-            upstream_sha_before=upstream_sha_before,
-            upstream_sha_after=upstream_sha,
-            notes="upstream_unchanged",
+        return _finalize(
+            RunOutcome(
+                exit_code=0,
+                outcome=state.OUTCOME_SUCCESS,
+                failure_stage=None,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes="upstream_unchanged",
+            )
         )
 
     # 2. capture backup
@@ -875,13 +1088,15 @@ def run_workflow(
                     conflicts_resolved_by_llm=conflicts_resolved_by_llm,
                     llm_calls=llm_calls,
                 )
-                return RunOutcome(
-                    exit_code=1,
-                    outcome=state.OUTCOME_FAILED,
-                    failure_stage=state.FAILURE_STAGE_RESOLVE,
-                    upstream_sha_before=upstream_sha_before,
-                    upstream_sha_after=upstream_sha,
-                    notes=notes,
+                return _finalize(
+                    RunOutcome(
+                        exit_code=1,
+                        outcome=state.OUTCOME_FAILED,
+                        failure_stage=state.FAILURE_STAGE_RESOLVE,
+                        upstream_sha_before=upstream_sha_before,
+                        upstream_sha_after=upstream_sha,
+                        notes=notes,
+                    )
                 )
             # Check for remaining conflicts.
             conflicted = git_ops.conflicted_files(config.lemonade_repo_path)
@@ -903,13 +1118,15 @@ def run_workflow(
                 conflicts_resolved_by_llm=conflicts_resolved_by_llm,
                 llm_calls=llm_calls,
             )
-            return RunOutcome(
-                exit_code=1,
-                outcome=state.OUTCOME_FAILED,
-                failure_stage=state.FAILURE_STAGE_REBASE,
-                upstream_sha_before=upstream_sha_before,
-                upstream_sha_after=upstream_sha,
-                notes=notes,
+            return _finalize(
+                RunOutcome(
+                    exit_code=1,
+                    outcome=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_REBASE,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    notes=notes,
+                )
             )
     elif outcome in (
         git_ops.RebaseOutcome.UP_TO_DATE,
@@ -966,13 +1183,15 @@ def run_workflow(
             conflicts_resolved_by_llm=conflicts_resolved_by_llm,
             llm_calls=llm_calls,
         )
-        return RunOutcome(
-            exit_code=1,
-            outcome=state.OUTCOME_FAILED,
-            failure_stage=state.FAILURE_STAGE_GATE_A,
-            upstream_sha_before=upstream_sha_before,
-            upstream_sha_after=upstream_sha,
-            notes=notes,
+        return _finalize(
+            RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_A,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+            )
         )
 
     if build_result.notes:
@@ -1016,13 +1235,15 @@ def run_workflow(
             conflicts_resolved_by_llm=conflicts_resolved_by_llm,
             llm_calls=llm_calls,
         )
-        return RunOutcome(
-            exit_code=1,
-            outcome=state.OUTCOME_FAILED,
-            failure_stage=state.FAILURE_STAGE_GATE_B,
-            upstream_sha_before=upstream_sha_before,
-            upstream_sha_after=upstream_sha,
-            notes=notes,
+        return _finalize(
+            RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_B,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+            )
         )
 
     # The versioned tag uses the git HEAD SHA at the time docker_build
@@ -1052,13 +1273,15 @@ def run_workflow(
             conflicts_resolved_by_llm=conflicts_resolved_by_llm,
             llm_calls=llm_calls,
         )
-        return RunOutcome(
-            exit_code=1,
-            outcome=state.OUTCOME_FAILED,
-            failure_stage=state.FAILURE_STAGE_GATE_B,
-            upstream_sha_before=upstream_sha_before,
-            upstream_sha_after=upstream_sha,
-            notes=notes,
+        return _finalize(
+            RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_B,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+            )
         )
 
     # Retag the new image as lemonade:current. This is the mutable
@@ -1127,7 +1350,7 @@ def run_workflow(
                 llm_calls=llm_calls,
             )
             if rollback_outcome is not None:
-                return rollback_outcome
+                return _finalize(rollback_outcome)
             _record_outcome(
                 db_path,
                 started_at=started_at,
@@ -1142,14 +1365,16 @@ def run_workflow(
                 llm_calls=llm_calls,
                 image_sha_after=image_sha_after,
             )
-            return RunOutcome(
-                exit_code=1,
-                outcome=state.OUTCOME_FAILED,
-                failure_stage=state.FAILURE_STAGE_GATE_C,
-                upstream_sha_before=upstream_sha_before,
-                upstream_sha_after=upstream_sha,
-                image_sha_after=image_sha_after,
-                notes=notes,
+            return _finalize(
+                RunOutcome(
+                    exit_code=1,
+                    outcome=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_GATE_C,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    image_sha_after=image_sha_after,
+                    notes=notes,
+                )
             )
 
         smoke_result = smoke.run_tests(smoke_tests, config.smoke_base_url)
@@ -1167,7 +1392,7 @@ def run_workflow(
             # Roll back to the previously-captured Backup.
             notes = "; ".join(
                 [
-                    f"gate C (smoke) failed: " f"{[f.test_name for f in smoke_result.failures]}",
+                    f"gate C (smoke) failed: {[f.test_name for f in smoke_result.failures]}",
                     *(notes_acc or []),
                 ]
             ).strip("; ")
@@ -1187,7 +1412,7 @@ def run_workflow(
                 llm_calls=llm_calls,
             )
             if rollback_outcome is not None:
-                return rollback_outcome
+                return _finalize(rollback_outcome)
             _record_outcome(
                 db_path,
                 started_at=started_at,
@@ -1202,14 +1427,16 @@ def run_workflow(
                 llm_calls=llm_calls,
                 image_sha_after=image_sha_after,
             )
-            return RunOutcome(
-                exit_code=1,
-                outcome=state.OUTCOME_FAILED,
-                failure_stage=state.FAILURE_STAGE_GATE_C,
-                upstream_sha_before=upstream_sha_before,
-                upstream_sha_after=upstream_sha,
-                image_sha_after=image_sha_after,
-                notes=notes,
+            return _finalize(
+                RunOutcome(
+                    exit_code=1,
+                    outcome=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_GATE_C,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    image_sha_after=image_sha_after,
+                    notes=notes,
+                )
             )
 
     # 7. record run + emit executed
@@ -1236,14 +1463,16 @@ def run_workflow(
         conflicts_total=conflicts_total,
         image_sha_after=image_sha_after,
     )
-    return RunOutcome(
-        exit_code=0,
-        outcome=state.OUTCOME_SUCCESS,
-        failure_stage=None,
-        upstream_sha_before=upstream_sha_before,
-        upstream_sha_after=upstream_sha,
-        image_sha_after=image_sha_after,
-        notes=notes,
+    return _finalize(
+        RunOutcome(
+            exit_code=0,
+            outcome=state.OUTCOME_SUCCESS,
+            failure_stage=None,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            image_sha_after=image_sha_after,
+            notes=notes,
+        )
     )
 
 

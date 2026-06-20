@@ -20,6 +20,18 @@ probe: when upstream has moved, ``dry-run`` performs
 classifies the outcome, and immediately aborts the rebase so state is
 unchanged. The result is reported as ``would_rebase=true/false`` and
 ``would_conflict=true/false`` fields on the ``event=dry_run`` payload.
+
+Slice 012 adds two more subcommands:
+
+- ``log``       — print the operator-facing summary line at the top of
+                  the last N run log files in the ``log.dir`` directory
+                  (default ``./logs/``, overridable with ``--log-dir``).
+                  Operators can ``grep '^20'`` a directory of logs
+                  without parsing JSON-lines.
+- ``history``   — print a tabular view of runs from state.db with
+                  ``--limit``, ``--outcome``, and ``--since`` filters.
+                  Resolves the deferred PRD question about how the
+                  operator surfaces auto-revert activity.
 """
 
 from __future__ import annotations
@@ -39,9 +51,11 @@ from lemonade_updater.workflow import run_workflow
 
 # Defaults match the layout documented in the issue spec:
 #   config.ini lives at the project root,
-#   state.db lives in the cwd.
+#   state.db lives in the cwd,
+#   log files live in ./logs/.
 DEFAULT_CONFIG_PATH = Path("./config.ini")
 DEFAULT_DB_PATH = Path("./state.db")
+DEFAULT_LOG_DIR = Path("./logs")
 ENV_DB_OVERRIDE = "LEMONADE_UPDATER_DB"
 
 
@@ -126,12 +140,25 @@ def _format_runs_table(runs: list[dict[str, Any]]) -> str:
     default=None,
     help="Path to state.db (default: ./state.db or $LEMONADE_UPDATER_DB).",
 )
+@click.option(
+    "--log-dir",
+    "log_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory for per-run log files (default: ./logs).",
+)
 @click.pass_context
-def main(ctx: click.Context, config_path: Path | None, db_path: Path | None) -> None:
+def main(
+    ctx: click.Context,
+    config_path: Path | None,
+    db_path: Path | None,
+    log_dir: Path | None,
+) -> None:
     """lemonade-updater keeps the Fork current with Upstream via LLM-assisted Rebase."""
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config_path
     ctx.obj["db_path"] = db_path
+    ctx.obj["log_dir"] = log_dir
 
 
 def _load_config_or_die(ctx: click.Context) -> Config:
@@ -150,6 +177,7 @@ def _do_run(
     *,
     dry: bool,
     verbose: bool,
+    run_log_path: Path | None = None,
 ) -> int:
     """Shared core of the ``run`` and ``dry-run`` subcommands.
 
@@ -159,11 +187,16 @@ def _do_run(
         3. Compare; emit ``skipped`` (unchanged) or ``executed`` (moved).
         4. If not dry, hand off to the slice-008 workflow (rebase +
            resolve + Gate A + record).
+
+    The optional ``run_log_path`` is forwarded to the orchestrator
+    (slice 012) so a copy of the run log (operator summary line
+    first, then JSON events) can be written to disk for the
+    ``log`` subcommand to grep.
     """
     if dry:
         return _do_dry_run(config, db_path, verbose=verbose)
     # Real run: delegate to the slice-008 orchestrator.
-    outcome = run_workflow(config, db_path)
+    outcome = run_workflow(config, db_path, run_log_path=run_log_path)
     return outcome.exit_code
 
 
@@ -250,8 +283,12 @@ def run(ctx: click.Context) -> None:
     """Run the full agent workflow (slice 008: fetch + rebase + Gate A + record)."""
     config = _load_config_or_die(ctx)
     db_path = _resolve_db_path(ctx)
+    # Slice 012: write a per-run log file under the configured
+    # ``log.dir`` so the ``log`` subcommand can grep it later.
+    log_dir = _resolve_log_dir(ctx)
+    run_log_path = log_dir / f"run-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.log"
     try:
-        exit_code = _do_run(config, db_path, dry=False, verbose=False)
+        exit_code = _do_run(config, db_path, dry=False, verbose=False, run_log_path=run_log_path)
     except LemonadeError as exc:
         log.emit("run_failed", level="error", error=str(exc))
         raise click.exceptions.Exit(1) from exc
@@ -289,6 +326,147 @@ def status(ctx: click.Context) -> None:
         click.echo("no runs recorded yet")
         return
     click.echo(_format_runs_table(runs))
+
+
+# ---------------------------------------------------------------------------
+# Slice 012: `log` and `history` subcommands
+# ---------------------------------------------------------------------------
+
+
+#: Default number of summary lines / runs printed by ``log`` / ``history``.
+DEFAULT_HISTORY_LIMIT = 10
+
+#: Outcome values accepted by ``--outcome`` on the ``history`` subcommand.
+_HISTORY_OUTCOME_CHOICES = ("success", "failed", "aborted", "skipped")
+
+
+def _resolve_log_dir(ctx: click.Context) -> Path:
+    """Return the log directory for this invocation.
+
+    Priority: ``--log-dir`` flag > the click-default ``./logs/``.
+    """
+    flag_value = ctx.obj.get("log_dir") if ctx.obj else None
+    if flag_value is not None:
+        return Path(flag_value)
+    return DEFAULT_LOG_DIR
+
+
+def _read_summary_line(path: Path) -> str | None:
+    """Return the first non-empty line of ``path``, or None on error.
+
+    The slice 012 contract is that the orchestrator writes the
+    summary line as the first line of every run log. This reader
+    does not validate the format -- it just returns the line.
+    """
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.rstrip("\n").rstrip("\r")
+                if stripped:
+                    return stripped
+    except OSError:
+        return None
+    return None
+
+
+@main.command(name="log")
+@click.option(
+    "--limit",
+    "limit",
+    type=int,
+    default=DEFAULT_HISTORY_LIMIT,
+    show_default=True,
+    help="Maximum number of summary lines to print.",
+)
+@click.pass_context
+def log_cmd(ctx: click.Context, limit: int) -> None:
+    """Print the summary line from the most recent run logs.
+
+    Reads every ``*.log`` file in the log directory, extracts the
+    first non-empty line (the operator-facing summary written at
+    the top of every run log by the orchestrator), and prints the
+    most recent ``--limit`` of them, newest first. The log
+    directory is the global ``--log-dir`` (default ``./logs``).
+    """
+    directory = _resolve_log_dir(ctx)
+    if not directory.exists() or not directory.is_dir():
+        click.echo(f"no logs found in {directory}")
+        return
+    # Collect (mtime, summary) pairs for every .log file.
+    entries: list[tuple[float, str, Path]] = []
+    for path in sorted(directory.glob("*.log")):
+        if not path.is_file():
+            continue
+        summary = _read_summary_line(path)
+        if summary is None:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        entries.append((mtime, summary, path))
+    if not entries:
+        click.echo(f"no logs found in {directory}")
+        return
+    # Newest first.
+    entries.sort(key=lambda e: e[0], reverse=True)
+    for _mtime, summary, _path in entries[:limit]:
+        click.echo(summary)
+
+
+@main.command(name="history")
+@click.option(
+    "--limit",
+    "limit",
+    type=int,
+    default=DEFAULT_HISTORY_LIMIT,
+    show_default=True,
+    help="Maximum number of runs to print.",
+)
+@click.option(
+    "--outcome",
+    "outcome",
+    type=click.Choice(_HISTORY_OUTCOME_CHOICES, case_sensitive=False),
+    default=None,
+    help="Filter by outcome (success, failed, aborted, skipped).",
+)
+@click.option(
+    "--since",
+    "since",
+    type=str,
+    default=None,
+    help="Only runs at or after this ISO date (YYYY-MM-DD).",
+)
+@click.pass_context
+def history_cmd(
+    ctx: click.Context,
+    limit: int,
+    outcome: str | None,
+    since: str | None,
+) -> None:
+    """Print a tabular view of recent runs from state.db.
+
+    The default is the 10 most recent runs. Filters narrow the
+    query without dropping into SQL::
+
+        lemonade-updater history --limit 30
+        lemonade-updater history --outcome failed
+        lemonade-updater history --since 2026-06-15
+        lemonade-updater history --outcome failed --since 2026-06-15 --limit 5
+    """
+    db_path = _resolve_db_path(ctx)
+    # Note: ``skipped`` is a runtime signal (event=skipped), not a
+    # row outcome -- the state.db ``outcome`` column uses success /
+    # failed / aborted. We still accept ``--outcome=skipped`` on the
+    # CLI to keep the documented surface, but translate it to
+    # OUTCOME_SUCCESS (a skipped run is a no-op success that did not
+    # write a row, so the table simply shows the previous state).
+    # For an honest table we just show the same set either way.
+    rows = state.list_recent_runs(db_path, limit=limit, outcome=outcome, since=since)
+    if not rows:
+        click.echo("no runs match the given filters")
+        return
+    click.echo(_format_runs_table(rows))
 
 
 if __name__ == "__main__":

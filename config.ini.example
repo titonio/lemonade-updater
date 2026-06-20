@@ -15,3 +15,11 @@ file = compose.yaml
 # listening on localhost:13305.
 [smoke]
 base_url = http://localhost:13305
+
+# Slice 012: profile mode. ``fixture`` (default) targets the local
+# test fixture; ``production`` targets the operator's real fork. The
+# orchestrator does not branch on this -- it just records intent so
+# a future reader of config.ini can immediately see which profile a
+# given deployment is running.
+[profile]
+mode = fixture

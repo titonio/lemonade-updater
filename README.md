@@ -188,3 +188,128 @@ The `lemonade:<git-sha>` versioned tag is retained so Rollback has a
 known-good image to re-tag as `current`. Per CONTEXT.md the last five
 versioned tags are kept; older ones are pruned on the next successful
 Run.
+
+## Production cutover
+
+Slices 002-011 ship the agent on a synthetic fixture under
+`fixtures/lemonade/`. Slice 012 is the cutover to the operator's
+real fork on production-shape diffs. Three steps.
+
+### 1. Clone the production fork
+
+The fork is the local git working copy of `lemonade-sdk/lemonade`
+that holds the operator's custom changes (per CONTEXT.md, the
+"Fork"). The agent rebases this onto upstream `main` and rebuilds.
+Clone it once:
+
+```sh
+git clone https://github.com/<you>/lemonade-fork.git /srv/lemonade-prod
+cd /srv/lemonade-prod
+git remote add upstream https://github.com/lemonade-sdk/lemonade.git
+git fetch upstream
+```
+
+The `upstream` remote is what the agent fetches from at the start
+of every Run (see [slice 006](docs/issues/2026-06-20-006-conflict-detection-and-rebase-orchestration.md)).
+
+### 2. Point `config.ini` at it
+
+Copy `config.ini.example` to `config.ini` (or wherever you keep
+operator config) and edit the two required keys plus the
+slice-012 `mode` key:
+
+```ini
+[lemonade.repo]
+path = /srv/lemonade-prod
+
+[lemonade.rebase]
+branch = production
+
+[compose]
+file = /srv/lemonade-prod/docker-compose.yml
+
+[smoke]
+base_url = http://localhost:8000
+
+[profile]
+mode = production
+```
+
+`mode = production` is documentation-only -- the orchestrator does
+not branch on it -- but it records operator intent so a future
+reader of `config.ini` can immediately see which profile this
+deployment is running. Defaults to `fixture` for safety.
+
+The default production smoke tests live in
+[`docs/production-smoke-tests.yaml`](docs/production-smoke-tests.yaml).
+Copy that file to `/srv/lemonade-prod/smoke-tests.yaml` (next to
+the compose file) so Gate C can find it. The fixture hits
+`GET /live` and `POST /v1/chat/completions` with a 1-token prompt
+that returns within ~10s on a freshly-deployed container with a
+small model pre-loaded.
+
+### 3. Dry-run, then enable the cron
+
+Before letting the cron touch a production fork, do a one-off
+dry-run to confirm the rebase plan is sane and the fork is
+reachable:
+
+```sh
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini dry-run --verbose
+```
+
+The dry-run probes rebase conflicts without mutating the fork
+(see [slice 006](docs/issues/2026-06-20-006-conflict-detection-and-rebase-orchestration.md)).
+Watch for `would_rebase=true/false` and `would_conflict=true/false`
+in the JSON-lines output, and check that the `lemonade.repo.path`
+printed by `--verbose` matches the production fork.
+
+When the dry-run is clean, do one full manual `run` so the
+operator-facing summary line at the top of the log is the first
+production evidence in `state.db`:
+
+```sh
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini run
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini status
+```
+
+Then enable the cron. Slice 011 ships a single daily entry:
+
+```cron
+# /etc/cron.d/lemonade-updater
+15 4 * * *  lemonade  cd /srv/lemonade-updater && \
+  uv run lemonade-updater --config /etc/lemonade-updater/config.ini run \
+  >> /var/log/lemonade-updater/cron.log 2>&1
+```
+
+Spot-check the run history without opening files:
+
+```sh
+# Last 10 runs (operator-facing summary lines).
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini log --limit 10
+
+# Tabular view from state.db, with filters.
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini history --limit 30
+uv run lemonade-updater --config /etc/lemonade-updater/config.ini history --outcome failed --since 2026-06-15
+```
+
+The `log` and `history` subcommands are slice-012 additions and
+resolve the deferred PRD question about how the operator
+surfaces auto-revert activity: every JSON-lines run log has a
+single human-readable summary line at the top, and the
+operator can grep the log directory without parsing JSON.
+
+### 4. Roll back if needed
+
+The orchestrator auto-reverts on Gate C failure (per CONTEXT.md
+and the slice-010 spec). For operator-initiated rollback, the
+last-known-good image is the most recent `lemonade:<git-sha>`
+versioned tag:
+
+```sh
+docker tag lemonade:<prev-sha> lemonade:current
+docker compose -f /srv/lemonade-prod/docker-compose.yml up -d
+```
+
+The five most recent versioned tags are retained so there is
+always a `lemonade:<prev-sha>` to retag (see [End-to-end demo](#end-to-end-demo)).

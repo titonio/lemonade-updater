@@ -195,7 +195,13 @@ def get_last_successful_upstream_sha(path: Path) -> str | None:
     return row[0]
 
 
-def list_recent_runs(path: Path, *, limit: int = 5) -> list[dict[str, Any]]:
+def list_recent_runs(
+    path: Path,
+    *,
+    limit: int = 5,
+    outcome: str | None = None,
+    since: str | None = None,
+) -> list[dict[str, Any]]:
     """Return the most recent ``limit`` runs as a list of dicts.
 
     Each dict has the same keys as the ``runs`` table columns
@@ -204,15 +210,39 @@ def list_recent_runs(path: Path, *, limit: int = 5) -> list[dict[str, Any]]:
     ``image_sha_before``, ``image_sha_after``, ``rebase_commits``,
     ``conflicts_total``, ``conflicts_resolved_by_llm``, ``llm_calls``,
     ``notes``). Returned in reverse-chronological order (newest first).
-    The ``status`` subcommand uses this to render a human-readable table.
+    The ``status`` and ``history`` subcommands use this to render a
+    human-readable table.
+
+    Args:
+        path: SQLite database file. Schema is created if absent.
+        limit: Maximum number of rows to return.
+        outcome: Optional filter; when set, only rows whose
+            ``outcome`` column matches this literal are returned
+            (e.g. ``state.OUTCOME_FAILED``).
+        since: Optional ISO date (YYYY-MM-DD) lower bound on
+            ``started_at``; rows with ``started_at < since`` are
+            excluded. Compared lexicographically -- ``started_at``
+            is stored in ISO-8601 form, so a date-only prefix sorts
+            correctly.
     """
     init_db(path)
 
+    clauses: list[str] = []
+    params: list[Any] = []
+    if outcome is not None:
+        clauses.append("outcome = ?")
+        params.append(outcome)
+    if since is not None:
+        clauses.append("started_at >= ?")
+        params.append(since)
+
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     columns_clause = ", ".join(_RUNS_COLUMNS)
+    params.append(limit)
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
-            f"SELECT {columns_clause} FROM runs ORDER BY id DESC LIMIT ?",
-            (limit,),
+            f"SELECT {columns_clause} FROM runs {where} ORDER BY id DESC LIMIT ?",
+            params,
         ).fetchall()
 
     result: list[dict[str, Any]] = []
