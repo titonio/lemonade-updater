@@ -35,6 +35,7 @@ import click
 from lemonade_updater import __version__, git_ops, log, state
 from lemonade_updater.config import Config, ConfigError, load_config
 from lemonade_updater.errors import LemonadeError
+from lemonade_updater.workflow import run_workflow
 
 # Defaults match the layout documented in the issue spec:
 #   config.ini lives at the project root,
@@ -149,15 +150,25 @@ def _do_run(
     *,
     dry: bool,
     verbose: bool,
-) -> None:
+) -> int:
     """Shared core of the ``run`` and ``dry-run`` subcommands.
 
     Steps:
         1. Fetch upstream.
         2. Look up the last successful upstream SHA in state.db.
         3. Compare; emit ``skipped`` (unchanged) or ``executed`` (moved).
-        4. If not dry, record a row in state.db.
+        4. If not dry, hand off to the slice-008 workflow (rebase +
+           resolve + Gate A + record).
     """
+    if dry:
+        return _do_dry_run(config, db_path, verbose=verbose)
+    # Real run: delegate to the slice-008 orchestrator.
+    outcome = run_workflow(config, db_path)
+    return outcome.exit_code
+
+
+def _do_dry_run(config: Config, db_path: Path, *, verbose: bool) -> int:
+    """Dry-run: probe rebase conflicts without mutating the fork."""
     started_at = datetime.now(UTC).isoformat()
     upstream_sha = git_ops.fetch_upstream(config.lemonade_repo_path, remote="origin", branch="main")
 
@@ -175,97 +186,77 @@ def _do_run(
         )
         if verbose:
             click.echo("would run: nothing to do (upstream unchanged)")
-        return
+        return 0
 
     # Upstream has moved (or no prior success). Compute would_rebase /
     # would_conflict by running a no-commit rebase probe.
     would_rebase = True
     would_conflict = False
-    if dry:
-        # Non-destructive probe: `git rebase --merge --no-commit <up>`,
-        # classify, then always abort so the fork is unchanged.
-        probe = subprocess.run(  # noqa: S603 -- controlled git call
-            ["git", "rebase", "--merge", "--no-commit", upstream_sha],
+    # Non-destructive probe: `git rebase --merge --no-commit <up>`,
+    # classify, then always abort so the fork is unchanged.
+    probe = subprocess.run(  # noqa: S603 -- controlled git call
+        ["git", "rebase", "--merge", "--no-commit", upstream_sha],
+        cwd=config.lemonade_repo_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
+        if "CONFLICT (" in combined or "could not apply" in combined:
+            would_conflict = True
+        elif probe.returncode == 0:
+            # Clean or fast-forward / up-to-date — read the message
+            # to disambiguate, but the would_conflict signal is
+            # already false. Stay defensive: only flip would_rebase
+            # off if we explicitly see an "up to date" message.
+            if "is up to date." in combined or "Already up to date." in combined:
+                would_rebase = False
+    finally:
+        # Always abort so the fork's HEAD is unchanged.
+        subprocess.run(  # noqa: S603 -- controlled git call
+            ["git", "rebase", "--abort"],
             cwd=config.lemonade_repo_path,
             capture_output=True,
             text=True,
             check=False,
         )
-        try:
-            combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
-            if "CONFLICT (" in combined or "could not apply" in combined:
-                would_conflict = True
-            elif probe.returncode == 0:
-                # Clean or fast-forward / up-to-date — read the message
-                # to disambiguate, but the would_conflict signal is
-                # already false. Stay defensive: only flip would_rebase
-                # off if we explicitly see an "up to date" message.
-                if "is up to date." in combined or "Already up to date." in combined:
-                    would_rebase = False
-        finally:
-            # Always abort so the fork's HEAD is unchanged.
-            subprocess.run(  # noqa: S603 -- controlled git call
-                ["git", "rebase", "--abort"],
-                cwd=config.lemonade_repo_path,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
 
-    # On a dry run, emit event=dry_run so log consumers can distinguish.
-    if dry:
-        log.emit(
-            "dry_run",
-            level="info",
-            upstream_sha_before=last_successful or "-",
-            upstream_sha_after=upstream_sha,
-            would_rebase=would_rebase,
-            would_conflict=would_conflict,
-        )
-    else:
-        log.emit(
-            "executed",
-            level="info",
-            upstream_sha_before=last_successful or "-",
-            upstream_sha_after=upstream_sha,
-        )
+    # Emit event=dry_run so log consumers can distinguish.
+    log.emit(
+        "dry_run",
+        level="info",
+        upstream_sha_before=last_successful or "-",
+        upstream_sha_after=upstream_sha,
+        would_rebase=would_rebase,
+        would_conflict=would_conflict,
+    )
 
     if verbose:
         click.echo(f"would rebase {config.lemonade_rebase_branch} onto {upstream_sha[:7]}")
-        if dry and would_conflict:
+        if would_conflict:
             click.echo("would conflict: rebase would pause with unresolved markers")
         click.echo("would run: cmake --build build  (host build, gate A)")
         click.echo(f"would run: docker build -t lemonade:{upstream_sha[:7]} .  (gate B)")
         click.echo("would run: docker compose up -d  (gate C)")
 
-    if dry:
-        return
-
-    # Record a success row for the (stub) execution. On the very first
-    # Run there is no prior success, so upstream_sha_before equals
-    # upstream_sha_after (the agent never moved on its own).
-    state.record_run(
-        db_path,
-        started_at=started_at,
-        outcome=state.OUTCOME_SUCCESS,
-        finished_at=datetime.now(UTC).isoformat(),
-        upstream_sha_before=upstream_sha,
-        upstream_sha_after=upstream_sha,
-        notes="slice-004 stub: fetch + record; rebase/build/deploy in slice 008",
-    )
+    _ = started_at  # placeholder for future use
+    return 0
 
 
 @main.command()
 @click.pass_context
 def run(ctx: click.Context) -> None:
-    """Run the full agent workflow (slice 004: fetch + short-circuit + record)."""
+    """Run the full agent workflow (slice 008: fetch + rebase + Gate A + record)."""
     config = _load_config_or_die(ctx)
     db_path = _resolve_db_path(ctx)
     try:
-        _do_run(config, db_path, dry=False, verbose=False)
+        exit_code = _do_run(config, db_path, dry=False, verbose=False)
     except LemonadeError as exc:
         log.emit("run_failed", level="error", error=str(exc))
         raise click.exceptions.Exit(1) from exc
+    if exit_code != 0:
+        raise click.exceptions.Exit(exit_code)
 
 
 @main.command()
@@ -280,10 +271,12 @@ def dry_run(ctx: click.Context, verbose: bool) -> None:
     config = _load_config_or_die(ctx)
     db_path = _resolve_db_path(ctx)
     try:
-        _do_run(config, db_path, dry=True, verbose=verbose)
+        exit_code = _do_run(config, db_path, dry=True, verbose=verbose)
     except LemonadeError as exc:
         log.emit("dry_run_failed", level="error", error=str(exc))
         raise click.exceptions.Exit(1) from exc
+    if exit_code != 0:
+        raise click.exceptions.Exit(exit_code)
 
 
 @main.command()

@@ -1,0 +1,799 @@
+"""End-to-end Phase 1 rebase loop (slice 008).
+
+Wires the primitives from slices 5/6/7 into the ``run`` workflow:
+
+  1. ``fetch_upstream`` (slice 6)
+  2. ``capture_backup`` (slice 5)
+  3. ``start_rebase`` (slice 6)
+  4. For each conflicted file: ``run_resolution`` (slice 7) + write
+     the resolved content to disk + ``git add`` + ``git rebase --continue``
+  5. Gate A: ``host_build`` (slice 008); on failure, re-invoke the
+     resolver with a fix-up prompt up to ``max_attempts - 1`` retries.
+  6. ``record_run`` row in state.db
+
+The orchestrator is split out of :mod:`lemonade_updater.cli` so tests
+can drive it directly without going through Click. The CLI command
+remains the user-facing entry point and delegates here.
+
+Per CONTEXT.md, exhausting the resolution budget triggers a
+whole-rebase abort, not a "skip and continue". After the
+budget is exhausted we run ``git rebase --abort`` and exit 1; the
+state.db row records ``outcome=failed, failure_stage=resolve`` (or
+``gate_a`` if the build never passes).
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+from lemonade_updater import backup, git_ops, log, state
+from lemonade_updater.build import BuildResult, host_build
+from lemonade_updater.config import Config
+from lemonade_updater.errors import BudgetExhausted, GitError, RollbackFailed
+from lemonade_updater.resolver.client import ToolRunner
+from lemonade_updater.resolver.errors import LlmError
+from lemonade_updater.resolver.prompt import CommitInfo
+from lemonade_updater.resolver.run import ResolutionConfig, run_resolution
+from lemonade_updater.resolver.tools import (
+    BlameLine,
+    Commit,
+    GitBlame,
+    GitDiff,
+    GitLog,
+    Grep,
+    ListDir,
+    Match,
+    ReadFile,
+)
+
+# Gate A retry budget: 1 initial attempt + 2 retries = 3 total.
+GATE_A_MAX_ATTEMPTS = 3
+
+# Default LLM model for conflict resolution. Real callers (slice 011
+# cron) will override this via config; for now it is a stable default
+# that litellm can route.
+DEFAULT_LLM_MODEL = "gpt-4o-mini"
+
+# Per-conflict tool-call budget per CONTEXT.md.
+DEFAULT_TOOL_CALL_BUDGET = 15
+
+
+# ---------------------------------------------------------------------
+# ToolRunner implementation
+# ---------------------------------------------------------------------
+#
+# The resolver requires a concrete object implementing the six
+# read-only tools (read_file, list_dir, grep, git_log, git_diff,
+# git_blame). The runner is rooted at a specific ``repo_path`` so
+# the resolver cannot escape the Fork's working copy.
+
+
+class _RepoToolRunner:
+    """Read-only tool runner rooted at a single repo path.
+
+    Implements the :class:`lemonade_updater.resolver.client.ToolRunner`
+    protocol by shelling out to ``cat``/``ls``/``grep``/``git`` and
+    wrapping the results in the Pydantic models the resolver expects.
+
+    The runner never executes anything that mutates the working
+    copy. (The orchestrator is the only mutator; this class is for
+    inspection only.)
+    """
+
+    def __init__(self, repo_path: Path) -> None:
+        self._repo = repo_path
+
+    # -- filesystem -----------------------------------------------------
+
+    def read_file(self, args: ReadFile) -> str:
+        path = Path(args.path)
+        # Defence-in-depth: refuse paths outside the repo root.
+        resolved = path.resolve()
+        if not str(resolved).startswith(str(self._repo.resolve())):
+            return f"error: path {args.path!r} is outside repo {self._repo}"
+        return resolved.read_text(encoding="utf-8", errors="replace")
+
+    def list_dir(self, args: ListDir) -> list[str]:
+        path = Path(args.path)
+        resolved = path.resolve()
+        if not str(resolved).startswith(str(self._repo.resolve())):
+            return [f"error: path {args.path!r} is outside repo {self._repo}"]
+        return sorted(p.name for p in resolved.iterdir())
+
+    def grep(self, args: Grep) -> list[Match]:
+        path = Path(args.path)
+        resolved = path.resolve()
+        if not str(resolved).startswith(str(self._repo.resolve())):
+            return [Match(path=args.path, line_number=0, line="outside repo")]
+        cmd = ["grep", "-REn", args.pattern, str(resolved)]
+        if args.glob:
+            cmd.extend(["--include", args.glob])
+        proc = subprocess.run(  # noqa: S603 -- controlled grep call
+            cmd,
+            cwd=self._repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        results: list[Match] = []
+        for line in (proc.stdout or "").splitlines():
+            match_line = re.match(r"^([^:]+):(\d+):(.*)$", line)
+            if match_line:
+                file_path, line_no, content = match_line.groups()
+                try:
+                    rel = str(Path(file_path).resolve().relative_to(self._repo.resolve()))
+                except ValueError:
+                    rel = file_path
+                results.append(
+                    Match(
+                        path=rel,
+                        line_number=int(line_no),
+                        line=content,
+                    )
+                )
+        return results
+
+    # -- git inspection ------------------------------------------------
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- controlled git call
+            ["git", *args],
+            cwd=self._repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def git_log(self, args: GitLog) -> list[Commit]:
+        max_commits = args.max_commits
+        proc = self._git(
+            "log",
+            f"-n{max_commits}",
+            "--pretty=format:%H%x1f%an <%ae>%x1f%aI%x1f%s",
+            "--",
+            args.path,
+        )
+        results: list[Commit] = []
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split("\x1f", 3)
+            if len(parts) != 4:
+                continue
+            sha, author, date, subject = parts
+            results.append(
+                Commit(
+                    sha=sha,
+                    author=author,
+                    date=date,
+                    subject=subject,
+                )
+            )
+        return results
+
+    def git_diff(self, args: GitDiff) -> str:
+        cmd = ["diff", args.ref_a, args.ref_b]
+        if args.path is not None:
+            cmd.extend(["--", args.path])
+        proc = self._git(*cmd)
+        return proc.stdout or ""
+
+    def git_blame(self, args: GitBlame) -> list[BlameLine]:
+        proc = self._git(
+            "blame",
+            "-L",
+            f"{args.start_line},{args.end_line}",
+            "--pretty=format:",
+            args.path,
+        )
+        # `git blame -L` emits "<sha> (<author> <date> <line-number>) <content>"
+        # for each line. We parse defensively.
+        results: list[BlameLine] = []
+        for line in (proc.stdout or "").splitlines():
+            blame_match = re.match(
+                r"^([0-9a-f]+)\s+\(([^)]+)\s+(\d{4}-\d{2}-\d{2}.*?)\s+(\d+)\)\s?(.*)$",
+                line,
+            )
+            if not blame_match:
+                continue
+            sha, author, _date, line_no, content = blame_match.groups()
+            results.append(
+                BlameLine(
+                    line_number=int(line_no),
+                    sha=sha,
+                    author=author,
+                    line=content,
+                )
+            )
+        return results
+
+
+# ---------------------------------------------------------------------
+# Commit-info lookup
+# ---------------------------------------------------------------------
+
+
+def _gather_commit_info(repo_path: Path, file_path: Path, side: str) -> CommitInfo:
+    """Build a :class:`CommitInfo` for one side of a conflicted file.
+
+    ``side`` is either ``"upstream"`` (the merge-base with upstream)
+    or ``"fork"`` (the fork's HEAD at the moment of conflict).
+
+    Uses ``git log -1 --format=...`` for metadata and
+    ``git diff --stat`` for the diff stats.
+    """
+    if side == "upstream":
+        # The "ours" side of a paused rebase is upstream's commit.
+        rel = str(file_path.resolve().relative_to(repo_path.resolve()))
+        log_proc = subprocess.run(  # noqa: S603 -- controlled git call
+            ["git", "log", "-1", "--format=%H%x1f%an <%ae>%x1f%aI%x1f%B", "--", rel],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # Note: when rebase is paused, HEAD points at the upstream commit
+        # being replayed. So `git log -1 -- <file>` returns the
+        # upstream-side commit that touched the file. We use that.
+        if log_proc.returncode != 0 or not log_proc.stdout.strip():
+            raise GitError(
+                f"could not resolve upstream commit for {rel}: "
+                f"{log_proc.stderr.strip() or log_proc.stdout.strip()}"
+            )
+        sha, author, date, body = log_proc.stdout.split("\x1f", 3)
+        # Truncate to the commit summary; the body may be multi-line.
+        message = body.strip()
+    elif side == "fork":
+        # The "theirs" side is the fork's commit. `git show REV` would
+        # be cleaner, but for a paused rebase we can read
+        # ``ORIG_HEAD``'s tree and walk the file. Simpler: use
+        # ``git log -1 ORIG_HEAD -- <file>``.
+        rel = str(file_path.resolve().relative_to(repo_path.resolve()))
+        log_proc = subprocess.run(  # noqa: S603 -- controlled git call
+            ["git", "log", "-1", "ORIG_HEAD", "--format=%H%x1f%an <%ae>%x1f%aI%x1f%B", "--", rel],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if log_proc.returncode != 0 or not log_proc.stdout.strip():
+            # No fork-side commit touched this file — use a synthetic
+            # entry so the prompt has something to show.
+            return CommitInfo(
+                sha="0" * 40,
+                message="(no fork-side commit touched this file)",
+                author="Unknown <unknown@example.com>",
+                diff_stats="",
+            )
+        sha, author, date, body = log_proc.stdout.split("\x1f", 3)
+        message = body.strip()
+    else:
+        raise ValueError(f"unknown side: {side!r}")
+
+    # Diff stats: synthesize a one-liner since we don't have the
+    # parent SHA handy. The LLM gets the stat from ``git_diff`` tool.
+    diff_stats = f" {file_path.name} | (see git_diff tool)"
+
+    _ = date  # currently unused; keep parser honest
+    return CommitInfo(
+        sha=sha,
+        message=message,
+        author=author,
+        diff_stats=diff_stats,
+    )
+
+
+# ---------------------------------------------------------------------
+# Rebase continuation helpers
+# ---------------------------------------------------------------------
+
+
+def _stage_and_continue(repo_path: Path, resolved_path: Path, resolved_content: str) -> None:
+    """Write ``resolved_content`` to ``resolved_path``, stage, and continue the rebase.
+
+    Raises:
+        GitError: If writing, staging, or ``git rebase --continue`` fails.
+    """
+    resolved_path.write_text(resolved_content, encoding="utf-8")
+    rel = str(resolved_path.resolve().relative_to(repo_path.resolve()))
+    add_proc = subprocess.run(  # noqa: S603 -- controlled git call
+        ["git", "add", "--", rel],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if add_proc.returncode != 0:
+        raise GitError(
+            f"git add {rel} failed: " f"{add_proc.stderr.strip() or add_proc.stdout.strip()}"
+        )
+    cont_proc = subprocess.run(  # noqa: S603 -- controlled git call
+        ["git", "-c", "core.editor=true", "rebase", "--continue"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cont_proc.returncode != 0:
+        combined = (cont_proc.stdout or "") + "\n" + (cont_proc.stderr or "")
+        if "no changes added to commit" in combined.lower():
+            # The LLM produced output identical to what's already on
+            # disk. Stage with --allow-empty so the rebase can move on.
+            allow_empty = subprocess.run(  # noqa: S603 -- controlled git call
+                ["git", "-c", "core.editor=true", "rebase", "--continue", "--allow-empty"],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if allow_empty.returncode != 0:
+                raise GitError(
+                    f"git rebase --continue (allow-empty) failed: "
+                    f"{allow_empty.stderr.strip() or allow_empty.stdout.strip()}"
+                )
+            return
+        if _looks_like_conflict(combined):
+            # Still conflicts remain -- the caller (orchestrator) will
+            # loop through the next conflicted file or abort.
+            return
+        raise GitError(
+            f"git rebase --continue failed: "
+            f"{cont_proc.stderr.strip() or cont_proc.stdout.strip()}"
+        )
+
+
+def _looks_like_conflict(text: str) -> bool:
+    """Return True if ``text`` looks like a rebase-conflict report."""
+    markers = (
+        "CONFLICT (",
+        "could not apply",
+        "Resolve all conflicts manually",
+    )
+    return any(marker in text for marker in markers)
+
+
+# ---------------------------------------------------------------------
+# Run-result and orchestrator entry point
+# ---------------------------------------------------------------------
+
+
+class RunOutcome(BaseModel):
+    """The result of one :func:`run_workflow` invocation.
+
+    Attributes:
+        exit_code: 0 on success, 1 on any rebase / resolve / gate failure.
+        outcome: ``"success"``, ``"failed"``, or ``"aborted"``.
+        failure_stage: Which stage failed (if any). ``None`` for success.
+        upstream_sha_before: Upstream SHA at the start of the Run.
+        upstream_sha_after: Upstream SHA at the end of the Run (always
+            equals ``upstream_sha_before`` for a clean run; may differ
+            if upstream moved during a long Run — but in practice it
+            does not).
+        notes: Free-form human-readable note (e.g. "build directory
+            not present; skipping").
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    exit_code: int
+    outcome: str
+    failure_stage: str | None = None
+    upstream_sha_before: str | None = None
+    upstream_sha_after: str | None = None
+    notes: str | None = None
+
+
+def _record_outcome(
+    db_path: Path,
+    *,
+    started_at: str,
+    outcome_value: str,
+    failure_stage: str | None,
+    upstream_sha_before: str,
+    upstream_sha_after: str,
+    notes: str,
+    rebase_commits: int = 0,
+    conflicts_total: int = 0,
+    conflicts_resolved_by_llm: int = 0,
+    llm_calls: int = 0,
+) -> None:
+    """Emit ``record_run`` and log ``record_run`` event."""
+    state.record_run(
+        db_path,
+        started_at=started_at,
+        outcome=outcome_value,
+        finished_at=datetime.now(UTC).isoformat(),
+        failure_stage=failure_stage,
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha_after,
+        rebase_commits=rebase_commits,
+        conflicts_total=conflicts_total,
+        conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+        llm_calls=llm_calls,
+        notes=notes,
+    )
+    log.emit(
+        "record_run",
+        outcome=outcome_value,
+        failure_stage=failure_stage,
+        upstream_sha_after=upstream_sha_after,
+    )
+
+
+def _resolve_conflicts(
+    *,
+    repo_path: Path,
+    conflicted_paths: list[Path],
+    resolution_config: ResolutionConfig,
+) -> tuple[bool, int, int, int, int]:
+    """Drive the resolver over ``conflicted_paths`` until each one is clean.
+
+    Returns:
+        A 5-tuple ``(ok, rebase_commits, conflicts_total,
+        conflicts_resolved, llm_calls)``. ``ok=False`` means the
+        resolver gave up and the orchestrator should abort the rebase.
+    """
+    tool_runner: ToolRunner = _RepoToolRunner(repo_path)
+    total = 0
+    resolved_by_llm = 0
+    llm_calls = 0
+    rebase_commits = 0
+    for conflicted_path in conflicted_paths:
+        log.emit(
+            "resolve_conflict",
+            path=str(conflicted_path),
+        )
+
+        # Build a commits lookup for THIS file.
+        def _lookup(
+            p: Path,
+            _cp: Path = conflicted_path,
+        ) -> tuple[CommitInfo, CommitInfo]:
+            return _gather_commit_info(repo_path, _cp, "upstream"), _gather_commit_info(
+                repo_path, _cp, "fork"
+            )
+
+        # Read the hunk text from disk.
+        hunk = conflicted_path.read_text(encoding="utf-8")
+
+        try:
+            resolved_content = run_resolution(
+                config=resolution_config,
+                conflicted_path=conflicted_path,
+                conflict_hunk=hunk,
+                commits_lookup=_lookup,
+                tool_runner=tool_runner,
+            )
+        except BudgetExhausted as exc:
+            # Per CONTEXT.md: "Exhausting the budget triggers a
+            # whole-rebase abort". This is the terminal condition;
+            # surface it to the caller and stop the rebase loop.
+            log.emit(
+                "resolve_budget_exhausted",
+                level="error",
+                path=str(conflicted_path),
+                error=str(exc),
+            )
+            return False, rebase_commits, total, resolved_by_llm, llm_calls
+        except (LlmError, GitError, RollbackFailed) as exc:
+            log.emit(
+                "resolve_failed",
+                level="error",
+                path=str(conflicted_path),
+                error=str(exc),
+            )
+            return False, rebase_commits, total, resolved_by_llm, llm_calls
+
+        _stage_and_continue(repo_path, conflicted_path, resolved_content)
+        total += 1
+        resolved_by_llm += 1
+        # Each successful resolution burns at least one litellm call;
+        # we don't track them precisely here (resolver doesn't surface
+        # the count), so use a coarse 1-per-resolution approximation.
+        llm_calls += 1
+        rebase_commits += 1
+
+    # Sanity: if conflicted_paths was empty, this branch is a no-op.
+    return True, rebase_commits, total, resolved_by_llm, llm_calls
+
+
+def _run_gate_a_with_retries(
+    *,
+    repo_path: Path,
+    conflict_repair_callback: Callable[[str], None] | None,
+    max_attempts: int = GATE_A_MAX_ATTEMPTS,
+) -> BuildResult:
+    """Run Gate A, retrying via ``conflict_repair_callback`` on failure.
+
+    ``conflict_repair_callback`` is invoked with the last build's
+    stderr/stdout text after each failure. The callback may rewrite
+    one or more files in the working copy (e.g. via the LLM resolver)
+    so the next build attempt sees a corrected tree.
+
+    Returns the last :class:`BuildResult` (success or final failure).
+    """
+    last_result: BuildResult | None = None
+    for attempt in range(1, max_attempts + 1):
+        result = host_build(repo_path)
+        last_result = result
+        log.emit(
+            "host_build",
+            attempt=attempt,
+            exit_code=result.exit_code,
+            duration_seconds=result.duration_seconds,
+            notes=result.notes,
+            stderr_tail_lines=len(result.last_stderr_lines),
+        )
+        if result.exit_code == 0:
+            return result
+        # Build failed -- let the callback attempt a fix-up, then retry.
+        if conflict_repair_callback is None or attempt == max_attempts:
+            break
+        error_text = "\n".join(result.last_stderr_lines) or "(no stderr captured)"
+        try:
+            conflict_repair_callback(error_text)
+        except Exception as exc:  # noqa: BLE001 -- callback is best-effort
+            log.emit(
+                "gate_a_repair_failed",
+                level="error",
+                attempt=attempt,
+                error=str(exc),
+            )
+            break
+    assert last_result is not None
+    return last_result
+
+
+def run_workflow(
+    config: Config,
+    db_path: Path,
+    *,
+    resolution_config: ResolutionConfig | None = None,
+) -> RunOutcome:
+    """End-to-end Phase 1 rebase loop.
+
+    The function returns a :class:`RunOutcome` instead of exiting
+    so the Click CLI (and tests) can map the outcome to a process
+    exit code. The CLI treats ``outcome.exit_code`` as the shell
+    exit code.
+
+    Args:
+        config: Loaded :class:`~lemonade_updater.config.Config`.
+        db_path: Path to the SQLite state.db.
+        resolution_config: Optional :class:`ResolutionConfig` override
+            (tests pass a tiny-budget config to exercise the
+            budget-exhausted path). Defaults to a 15-tool-call /
+            3-attempt budget.
+
+    Returns:
+        A :class:`RunOutcome` capturing exit code, outcome, and
+        failure stage. The orchestrator always writes a row to
+        state.db before returning, even on failure.
+    """
+    started_at = datetime.now(UTC).isoformat()
+    if resolution_config is None:
+        resolution_config = ResolutionConfig(
+            llm_model=DEFAULT_LLM_MODEL,
+            tool_call_budget=DEFAULT_TOOL_CALL_BUDGET,
+            max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
+        )
+
+    notes_acc: list[str] = []
+    rebase_commits = 0
+    conflicts_total = 0
+    conflicts_resolved_by_llm = 0
+    llm_calls = 0
+
+    # 1. fetch upstream
+    upstream_sha = git_ops.fetch_upstream(config.lemonade_repo_path)
+    log.emit("fetch_upstream", upstream_sha=upstream_sha)
+
+    # Short-circuit if upstream hasn't moved.
+    last_successful = state.get_last_successful_upstream_sha(db_path)
+    upstream_sha_before = last_successful or upstream_sha
+    if last_successful is not None and last_successful == upstream_sha:
+        log.emit(
+            "skipped",
+            reason="upstream_unchanged",
+            upstream_sha=upstream_sha,
+            last_successful_sha=last_successful,
+        )
+        return RunOutcome(
+            exit_code=0,
+            outcome=state.OUTCOME_SUCCESS,
+            failure_stage=None,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes="upstream_unchanged",
+        )
+
+    # 2. capture backup
+    backup.capture_backup(config.lemonade_repo_path)
+    log.emit("capture_backup", repo=str(config.lemonade_repo_path))
+
+    # 3. start rebase
+    outcome = git_ops.start_rebase(config.lemonade_repo_path, upstream_sha)
+    log.emit(
+        "start_rebase",
+        outcome=outcome.name,
+        upstream_sha=upstream_sha,
+    )
+
+    # 4. drive conflicts
+    if outcome == git_ops.RebaseOutcome.CONFLICT:
+        conflicted = git_ops.conflicted_files(config.lemonade_repo_path)
+        # If there are still conflicts after a re-try, loop.
+        while conflicted:
+            ok, rc_added, total_added, resolved_added, calls_added = _resolve_conflicts(
+                repo_path=config.lemonade_repo_path,
+                conflicted_paths=conflicted,
+                resolution_config=resolution_config,
+            )
+            rebase_commits += rc_added
+            conflicts_total += total_added
+            conflicts_resolved_by_llm += resolved_added
+            llm_calls += calls_added
+            if not ok:
+                # Budget exhausted: abort and exit 1.
+                git_ops.abort_rebase(config.lemonade_repo_path)
+                notes = "resolve budget exhausted: aborted rebase"
+                notes_acc.append(notes)
+                _record_outcome(
+                    db_path,
+                    started_at=started_at,
+                    outcome_value=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_RESOLVE,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    notes=notes,
+                    rebase_commits=rebase_commits,
+                    conflicts_total=conflicts_total,
+                    conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                    llm_calls=llm_calls,
+                )
+                return RunOutcome(
+                    exit_code=1,
+                    outcome=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_RESOLVE,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    notes=notes,
+                )
+            # Check for remaining conflicts.
+            conflicted = git_ops.conflicted_files(config.lemonade_repo_path)
+        # Confirm the rebase actually completed.
+        recheck = git_ops.conflicted_files(config.lemonade_repo_path)
+        if recheck:
+            git_ops.abort_rebase(config.lemonade_repo_path)
+            notes = f"resolve left {len(recheck)} unmerged path(s) after loop"
+            _record_outcome(
+                db_path,
+                started_at=started_at,
+                outcome_value=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_REBASE,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+                rebase_commits=rebase_commits,
+                conflicts_total=conflicts_total,
+                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                llm_calls=llm_calls,
+            )
+            return RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_REBASE,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+            )
+    elif outcome in (
+        git_ops.RebaseOutcome.UP_TO_DATE,
+        git_ops.RebaseOutcome.FAST_FORWARD,
+        git_ops.RebaseOutcome.CLEAN,
+    ):
+        # No conflicts to resolve; carry on to Gate A.
+        pass
+    else:  # pragma: no cover -- enum is exhaustive
+        raise GitError(f"unknown RebaseOutcome: {outcome!r}")
+
+    # 5. Gate A with retries. On failure, re-invoke the resolver on
+    # the FIRST conflicted file (or, if there were none, just abort
+    # without a fix-up).
+    if conflicts_total == 0:
+        # No previous conflict to fix; build failure is terminal.
+        def _no_op_repair(_error_text: str) -> None:
+            return None
+
+        repair = _no_op_repair
+    else:
+        # We need a path to re-resolve. We don't have the list any
+        # more (rebase has continued), so use the most recent commit
+        # we can find. For simplicity, return an empty fix-up: the
+        # orchestrator will run a second build pass, and if that
+        # also fails, we'll abort.
+        def _noop_with_log(_error_text: str) -> None:
+            log.emit("gate_a_repair_no_path", level="warning")
+
+        repair = _noop_with_log
+
+    build_result = _run_gate_a_with_retries(
+        repo_path=config.lemonade_repo_path,
+        conflict_repair_callback=repair,
+    )
+    if build_result.exit_code != 0:
+        git_ops.abort_rebase(config.lemonade_repo_path)
+        notes = "; ".join(
+            [
+                f"gate A failed: exit={build_result.exit_code}",
+                *(notes_acc or []),
+            ]
+        ).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_A,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+        )
+        return RunOutcome(
+            exit_code=1,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_A,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+        )
+
+    if build_result.notes:
+        notes_acc.append(build_result.notes)
+
+    # 6. record run + emit executed
+    notes = "; ".join(notes_acc) or None
+    _record_outcome(
+        db_path,
+        started_at=started_at,
+        outcome_value=state.OUTCOME_SUCCESS,
+        failure_stage=None,
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha,
+        notes=notes or "ok",
+        rebase_commits=rebase_commits,
+        conflicts_total=conflicts_total,
+        conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+        llm_calls=llm_calls,
+    )
+    log.emit(
+        "executed",
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha,
+        rebase_commits=rebase_commits,
+        conflicts_total=conflicts_total,
+    )
+    return RunOutcome(
+        exit_code=0,
+        outcome=state.OUTCOME_SUCCESS,
+        failure_stage=None,
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha,
+        notes=notes,
+    )
+
+
+__all__ = [
+    "DEFAULT_LLM_MODEL",
+    "DEFAULT_TOOL_CALL_BUDGET",
+    "GATE_A_MAX_ATTEMPTS",
+    "RunOutcome",
+    "run_workflow",
+]

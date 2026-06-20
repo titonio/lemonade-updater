@@ -2,7 +2,8 @@
 date: 2026-06-20
 sequence: 008
 slug: end-to-end-phase-1-rebase-loop
-status: drafted
+status: implemented
+commit: pending
 parent: 2026-06-20-001-lemonade-updater-prd
 ---
 

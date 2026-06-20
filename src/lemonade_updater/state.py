@@ -27,6 +27,7 @@ OUTCOME_ABORTED = "aborted"
 # Failure-stage values written to runs.failure_stage. May be NULL when
 # the Run succeeded or was aborted before any stage produced output.
 FAILURE_STAGE_REBASE = "rebase"
+FAILURE_STAGE_RESOLVE = "resolve"
 FAILURE_STAGE_GATE_A = "gate_a"
 FAILURE_STAGE_GATE_B = "gate_b"
 FAILURE_STAGE_GATE_C = "gate_c"
