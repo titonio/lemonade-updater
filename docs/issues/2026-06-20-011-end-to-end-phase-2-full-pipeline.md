@@ -4,7 +4,7 @@ sequence: 011
 slug: end-to-end-phase-2-full-pipeline
 status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
-implemented_by_commit: PENDING
+implemented_by_commit: 7d12baa
 ---
 
 # End-to-end Phase 2: full pipeline integration + state.db observability
