@@ -2,8 +2,9 @@
 date: 2026-06-20
 sequence: 010
 slug: smoke-tests-and-compose-deploy
-status: drafted
+status: implemented
 parent: 2026-06-20-001-lemonade-updater-prd
+implemented_by_commit: PENDING
 ---
 
 # Smoke test runner + compose deploy + Gate C + auto-revert

@@ -72,3 +72,12 @@ class RollbackFailed(LemonadeError):
     This is the worst-case terminal state: neither the new build nor
     the previous Backup is reliably in place. Surface loudly.
     """
+
+
+class DeployError(LemonadeError):
+    """A ``docker compose`` deploy step failed.
+
+    Raised by :mod:`lemonade_updater.deploy` when ``docker compose up``
+    or ``docker compose down`` exits non-zero. The orchestrator treats
+    this as a Gate C failure and triggers Rollback.
+    """

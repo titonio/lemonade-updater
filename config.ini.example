@@ -5,3 +5,13 @@ path = /absolute/path/to/your/lemonade-fork
 
 [lemonade.rebase]
 branch = lemonade-fork
+
+# Slice 010: docker-compose file (Gate C). Defaults to ./compose.yaml
+# relative to lemonade.repo.path.
+[compose]
+file = compose.yaml
+
+# Slice 010: base URL the smoke runner probes. Default: lemonade-server
+# listening on localhost:13305.
+[smoke]
+base_url = http://localhost:13305

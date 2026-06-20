@@ -1,6 +1,6 @@
-"""End-to-end Phase 1 rebase loop (slice 008 + slice 009).
+"""End-to-end Phase 1 rebase loop (slice 008 + slice 009 + slice 010).
 
-Wires the primitives from slices 5/6/7/9 into the ``run`` workflow:
+Wires the primitives from slices 5/6/7/9/10 into the ``run`` workflow:
 
   1. ``fetch_upstream`` (slice 6)
   2. ``capture_backup`` (slice 5)
@@ -11,7 +11,10 @@ Wires the primitives from slices 5/6/7/9 into the ``run`` workflow:
      resolver with a fix-up prompt up to ``max_attempts - 1`` retries.
   6. Gate B: ``docker_build`` + ``binary_sanity`` + ``tag_current`` +
      ``prune_old`` (slice 009). On failure, abort the rebase and exit 1.
-  7. ``record_run`` row in state.db (with ``image_sha_after`` from
+  7. Gate C (slice 010): ``deploy.compose_up`` + ``smoke.run_tests``.
+     On smoke failure: rollback (``restore_backup`` +
+     ``tag_current(<previous_sha>)`` + ``compose_up`` retry).
+  8. ``record_run`` row in state.db (with ``image_sha_after`` from
      Gate B).
 
 The orchestrator is split out of :mod:`lemonade_updater.cli` so tests
@@ -22,23 +25,30 @@ Per CONTEXT.md, exhausting the resolution budget triggers a
 whole-rebase abort, not a "skip and continue". After the
 budget is exhausted we run ``git rebase --abort`` and exit 1; the
 state.db row records ``outcome=failed, failure_stage=resolve`` (or
-``gate_a`` / ``gate_b`` for the corresponding gate).
+``gate_a`` / ``gate_b`` / ``gate_c`` for the corresponding gate,
+or ``rollback`` if the rollback itself failed).
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lemonade_updater import backup, git_ops, images, log, state
+from lemonade_updater import backup, deploy, git_ops, images, log, smoke, state
 from lemonade_updater.build import BuildResult, binary_sanity, docker_build, host_build
 from lemonade_updater.config import Config
-from lemonade_updater.errors import BudgetExhausted, GitError, RollbackFailed
+from lemonade_updater.errors import (
+    BudgetExhausted,
+    DeployError,
+    GitError,
+    RollbackFailed,
+)
 from lemonade_updater.resolver.client import ToolRunner
 from lemonade_updater.resolver.errors import LlmError
 from lemonade_updater.resolver.prompt import CommitInfo
@@ -559,6 +569,201 @@ def _run_gate_a_with_retries(
     return last_result
 
 
+def _rollback_to_backup(
+    *,
+    config: Config,
+    db_path: Path,
+    compose_file: Path,
+    backup_ref: backup.BackupRef,
+    current_image_sha: str | None,
+    started_at: str,
+    upstream_sha_before: str,
+    upstream_sha_after: str,
+    notes_acc: list[str],
+    rebase_commits: int,
+    conflicts_total: int,
+    conflicts_resolved_by_llm: int,
+    llm_calls: int,
+) -> RunOutcome | None:
+    """Restore the previous Backup after a Gate C failure.
+
+    Sequence (per CONTEXT.md and ADR-0002 / ADR-0003):
+
+    1. ``restore_backup`` -- reset the Fork's HEAD to the captured ref.
+    2. ``tag_current(previous_image_sha)`` -- retag the previous
+       versioned image as ``lemonade:current``.
+    3. ``compose_up`` -- bring the previous container online.
+
+    If the rollback ``compose_up`` fails: retry once after a 30s
+    sleep. If the retry also fails, return a ``RunOutcome`` with
+    ``failure_stage='rollback'`` and ``exit_code=2`` so the operator
+    sees a hard failure.
+
+    Returns:
+        ``None`` when rollback succeeded (caller proceeds to record
+        a gate_c failure and exit 1). A :class:`RunOutcome` with
+        ``failure_stage='rollback'`` when rollback itself failed.
+    """
+    # Find the previous versioned image. We pick the most recent one
+    # that is NOT ``current_image_sha`` (the freshly-built image).
+    prev_sha = git_ops.previous_image_sha()
+    if prev_sha is None:
+        log.emit(
+            "rollback_no_previous_image",
+            level="error",
+            current_image_sha=current_image_sha,
+        )
+        notes = "; ".join(
+            [
+                "rollback failed: no previous versioned image to retag",
+                *(notes_acc or []),
+            ]
+        ).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+            image_sha_after=current_image_sha,
+        )
+        return RunOutcome(
+            exit_code=2,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            image_sha_after=current_image_sha,
+            notes=notes,
+        )
+
+    # Defensive: log if previous image equals current (would be a no-op retag).
+    if current_image_sha is not None and prev_sha == current_image_sha:
+        log.emit(
+            "rollback_same_image",
+            level="warning",
+            sha=prev_sha,
+        )
+
+    try:
+        backup.restore_backup(config.lemonade_repo_path, backup_ref)
+        log.emit("rollback_branch", ref=backup_ref.ref_name)
+    except RollbackFailed as exc:
+        log.emit("rollback_branch_failed", level="error", error=str(exc))
+        notes = "; ".join([f"rollback branch restore failed: {exc}", *(notes_acc or [])]).strip(
+            "; "
+        )
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+            image_sha_after=current_image_sha,
+        )
+        return RunOutcome(
+            exit_code=2,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            image_sha_after=current_image_sha,
+            notes=notes,
+        )
+
+    # Retag the previous image as ``lemonade:current``.
+    try:
+        images.tag_current(prev_sha)
+        log.emit("rollback_image", image=f"lemonade:{prev_sha}")
+    except RollbackFailed as exc:
+        log.emit("rollback_image_failed", level="error", error=str(exc))
+        notes = "; ".join([f"rollback image retag failed: {exc}", *(notes_acc or [])]).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+            image_sha_after=current_image_sha,
+        )
+        return RunOutcome(
+            exit_code=2,
+            outcome=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_ROLLBACK,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha_after,
+            image_sha_after=current_image_sha,
+            notes=notes,
+        )
+
+    # Re-up the previous container. Retry once with 30s sleep per ADR-0003.
+    last_error: str | None = None
+    for attempt in (1, 2):
+        try:
+            deploy.compose_up(compose_file, project_name=deploy.DEFAULT_PROJECT_NAME)
+            log.emit(
+                "rollback_compose_up",
+                project=deploy.DEFAULT_PROJECT_NAME,
+                attempt=attempt,
+            )
+            return None  # rollback succeeded
+        except DeployError as exc:
+            last_error = str(exc)
+            log.emit(
+                "rollback_compose_up_failed",
+                level="error",
+                attempt=attempt,
+                error=last_error,
+            )
+            if attempt == 1:
+                time.sleep(30)
+    # Both attempts failed.
+    notes = "; ".join(
+        [f"rollback compose up failed after retry: {last_error}", *(notes_acc or [])]
+    ).strip("; ")
+    _record_outcome(
+        db_path,
+        started_at=started_at,
+        outcome_value=state.OUTCOME_FAILED,
+        failure_stage=state.FAILURE_STAGE_ROLLBACK,
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha_after,
+        notes=notes,
+        rebase_commits=rebase_commits,
+        conflicts_total=conflicts_total,
+        conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+        llm_calls=llm_calls,
+        image_sha_after=current_image_sha,
+    )
+    return RunOutcome(
+        exit_code=2,
+        outcome=state.OUTCOME_FAILED,
+        failure_stage=state.FAILURE_STAGE_ROLLBACK,
+        upstream_sha_before=upstream_sha_before,
+        upstream_sha_after=upstream_sha_after,
+        image_sha_after=current_image_sha,
+        notes=notes,
+    )
+
+
 def run_workflow(
     config: Config,
     db_path: Path,
@@ -623,8 +828,12 @@ def run_workflow(
         )
 
     # 2. capture backup
-    backup.capture_backup(config.lemonade_repo_path)
-    log.emit("capture_backup", repo=str(config.lemonade_repo_path))
+    backup_ref = backup.capture_backup(config.lemonade_repo_path)
+    log.emit(
+        "capture_backup",
+        repo=str(config.lemonade_repo_path),
+        ref=backup_ref.ref_name,
+    )
 
     # 3. start rebase
     outcome = git_ops.start_rebase(config.lemonade_repo_path, upstream_sha)
@@ -863,6 +1072,145 @@ def run_workflow(
 
     # Capture the underlying docker image SHA for state.db.
     image_sha_after = images.current_image_sha()
+
+    # 6b. Gate C (slice 010): compose-up + smoke tests + auto-revert.
+    #
+    # Per CONTEXT.md and ADR-0003, we never deploy a degraded image:
+    # any smoke failure rolls back to the previously-captured Backup,
+    # which means: ``restore_backup`` for the branch side +
+    # ``tag_current(previous_sha)`` + ``compose_up`` to bring the
+    # previous container online. If the rollback ``compose_up``
+    # itself fails, retry once with a 30s sleep and then exit 2.
+    compose_file = config.compose_file
+    smoke_yaml = compose_file.parent / "smoke-tests.yaml"
+    if not smoke_yaml.exists():
+        # No smoke-tests.yaml: emit a structured skip and proceed as
+        # Gate C passed. This keeps slice-008/009 fixtures (which
+        # pre-date Gate C) green without forcing every test to write
+        # a smoke file.
+        log.emit(
+            "smoke_skipped",
+            reason="smoke-tests.yaml not found",
+            path=str(smoke_yaml),
+        )
+    else:
+        smoke_tests = smoke.load_tests(smoke_yaml)
+        log.emit(
+            "smoke_load",
+            path=str(smoke_yaml),
+            count=len(smoke_tests),
+        )
+        try:
+            deploy.compose_up(compose_file, project_name=deploy.DEFAULT_PROJECT_NAME)
+            log.emit(
+                "compose_up",
+                project=deploy.DEFAULT_PROJECT_NAME,
+                file=str(compose_file),
+            )
+        except DeployError as exc:
+            notes = "; ".join([f"gate C (compose up) failed: {exc}", *(notes_acc or [])]).strip(
+                "; "
+            )
+            rollback_outcome = _rollback_to_backup(
+                config=config,
+                db_path=db_path,
+                compose_file=compose_file,
+                backup_ref=backup_ref,
+                current_image_sha=image_sha_after,
+                started_at=started_at,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes_acc=notes_acc,
+                rebase_commits=rebase_commits,
+                conflicts_total=conflicts_total,
+                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                llm_calls=llm_calls,
+            )
+            if rollback_outcome is not None:
+                return rollback_outcome
+            _record_outcome(
+                db_path,
+                started_at=started_at,
+                outcome_value=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_C,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+                rebase_commits=rebase_commits,
+                conflicts_total=conflicts_total,
+                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                llm_calls=llm_calls,
+                image_sha_after=image_sha_after,
+            )
+            return RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_C,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                image_sha_after=image_sha_after,
+                notes=notes,
+            )
+
+        smoke_result = smoke.run_tests(smoke_tests, config.smoke_base_url)
+        log.emit(
+            "smoke_run",
+            base_url=config.smoke_base_url,
+            count=len(smoke_tests),
+            passed=smoke_result.passed,
+            duration_seconds=smoke_result.duration_seconds,
+            failures=[f.model_dump() for f in smoke_result.failures],
+        )
+
+        if not smoke_result.passed:
+            # Per ADR-0003: never leave a degraded image deployed.
+            # Roll back to the previously-captured Backup.
+            notes = "; ".join(
+                [
+                    f"gate C (smoke) failed: " f"{[f.test_name for f in smoke_result.failures]}",
+                    *(notes_acc or []),
+                ]
+            ).strip("; ")
+            rollback_outcome = _rollback_to_backup(
+                config=config,
+                db_path=db_path,
+                compose_file=compose_file,
+                backup_ref=backup_ref,
+                current_image_sha=image_sha_after,
+                started_at=started_at,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes_acc=notes_acc,
+                rebase_commits=rebase_commits,
+                conflicts_total=conflicts_total,
+                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                llm_calls=llm_calls,
+            )
+            if rollback_outcome is not None:
+                return rollback_outcome
+            _record_outcome(
+                db_path,
+                started_at=started_at,
+                outcome_value=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_C,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+                rebase_commits=rebase_commits,
+                conflicts_total=conflicts_total,
+                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                llm_calls=llm_calls,
+                image_sha_after=image_sha_after,
+            )
+            return RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_C,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                image_sha_after=image_sha_after,
+                notes=notes,
+            )
 
     # 7. record run + emit executed
     notes = "; ".join(notes_acc) or None

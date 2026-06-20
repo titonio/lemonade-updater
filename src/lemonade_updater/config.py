@@ -8,6 +8,13 @@ and the branch within the Fork that is rebased onto Upstream
 Per CONTEXT.md, there are no silent defaults for these keys: a missing
 or empty value is a hard ConfigError. The agent cannot run a Rebase
 without both pieces of information.
+
+Slice 010 adds two optional keys with safe defaults:
+
+- ``compose.file`` -- path to the docker-compose YAML file (default
+  ``compose.yaml``, resolved relative to ``lemonade.repo.path``).
+- ``smoke.base_url`` -- base URL for Gate C smoke tests (default
+  ``http://localhost:13305``).
 """
 
 from __future__ import annotations
@@ -19,6 +26,12 @@ from pydantic import BaseModel, ConfigDict
 
 from lemonade_updater.errors import ConfigError
 
+# Default compose file (relative to the lemonade repo root).
+DEFAULT_COMPOSE_FILE = Path("compose.yaml")
+
+# Default base URL the smoke runner probes.
+DEFAULT_SMOKE_BASE_URL = "http://localhost:13305"
+
 
 class Config(BaseModel):
     """Validated configuration for lemonade-updater.
@@ -29,21 +42,42 @@ class Config(BaseModel):
             custom changes).
         lemonade_rebase_branch: Branch name within the Fork that is
             rebased onto Upstream `main`.
+        compose_file: Path to the docker-compose YAML the agent
+            brings up in Gate C. Relative paths are interpreted
+            against ``lemonade_repo_path``.
+        smoke_base_url: Base URL for the Gate C smoke runner
+            (e.g. ``http://localhost:13305``).
     """
 
     model_config = ConfigDict(frozen=True)
 
     lemonade_repo_path: Path
     lemonade_rebase_branch: str
+    compose_file: Path = DEFAULT_COMPOSE_FILE
+    smoke_base_url: str = DEFAULT_SMOKE_BASE_URL
+
+
+def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
+    """Return an absolute Path for the compose file.
+
+    Absolute paths are taken as-is; relative paths are resolved
+    against ``repo_path``.
+    """
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    return (repo_path / p).resolve()
 
 
 def load_config(path: Path) -> Config:
     """Load and validate config.ini at ``path``.
 
-    Reads the two required keys — ``lemonade.repo.path`` and
-    ``lemonade.rebase.branch`` — from the INI file. Raises
+    Reads the two required keys -- ``lemonade.repo.path`` and
+    ``lemonade.rebase.branch`` -- from the INI file. The two
+    slice-010 keys (``compose.file``, ``smoke.base_url``) are
+    optional and fall back to documented defaults. Raises
     ``ConfigError`` if the file is missing, unreadable, or missing a
-    required key. No silent defaults.
+    required key. No silent defaults for the required keys.
 
     Args:
         path: Filesystem path to the config.ini file.
@@ -75,7 +109,25 @@ def load_config(path: Path) -> Config:
     if not branch:
         raise ConfigError("lemonade.rebase.branch is empty in config.ini")
 
+    repo_path = Path(repo_path_str).expanduser()
+
+    # Optional keys: each has a documented default. Missing sections
+    # are not an error -- only a bad value is.
+    compose_file = DEFAULT_COMPOSE_FILE
+    if parser.has_section("compose") and parser.has_option("compose", "file"):
+        raw = parser.get("compose", "file").strip()
+        if raw:
+            compose_file = _resolve_compose_path(repo_path, raw)
+
+    smoke_base_url = DEFAULT_SMOKE_BASE_URL
+    if parser.has_section("smoke") and parser.has_option("smoke", "base_url"):
+        raw = parser.get("smoke", "base_url").strip()
+        if raw:
+            smoke_base_url = raw
+
     return Config(
-        lemonade_repo_path=Path(repo_path_str).expanduser(),
+        lemonade_repo_path=repo_path,
         lemonade_rebase_branch=branch,
+        compose_file=compose_file,
+        smoke_base_url=smoke_base_url,
     )
