@@ -74,6 +74,33 @@ The `lemonade:<git-sha>` form of every successful image, retained for the
 last 5 deploys so Rollback has something to retag.
 _Avoid_: immutable-tag, pinned-tag
 
+## ROCmFP4 pipeline
+
+**ROCmFP4 staging**:
+The pre-Gate-A step that runs `scripts/build-llamacpp-rocmfp4/build-and-stage.sh`
+(without `--use-local`) to clone the upstream `mtp-rocmfp4-strix` HEAD, build
+the ROCmFP4 llama-server binary + libs, and stage them into `contrib/rocmfp4/`.
+Always runs when configured, regardless of whether the lemonade-side rebase
+had conflicts. Replaces the operator's manual `build-and-stage.sh` invocation
+from `docs/build-end-to-end.md` step 2.
+_Avoid_: rocm-build, backend-build, fp4-stage
+
+**ROCmFP4 upstream**:
+The `charlie12345/rocmfp4-llama` repository, branch `mtp-rocmfp4-strix`. The
+agent fetches its HEAD during ROCmFP4 staging and records the SHA in
+`state.db` as `rocmfp4_sha_after`. Distinct from **Upstream**
+(lemonade-sdk/lemonade).
+_Avoid_: backend-source, fp4-origin
+
+**Auto-bump**:
+The commit authored by the orchestrator on the fork after a successful
+ROCmFP4 staging, of the form `chore(rocmfp4): bump to <version>`. Updates
+`src/cpp/resources/backend_versions.json` `llamacpp-rocmfp4.rocm` so the
+Dockerfile's `install_from_github()` consistency check passes against the
+staged `contrib/rocmfp4/version.txt`. Authored by the agent identity
+`"lemonade-updater <lemonade-updater@localhost>"`.
+_Avoid_: bump-commit, version-pin, backend-pin
+
 ## Agent runtime
 
 **Run**:
