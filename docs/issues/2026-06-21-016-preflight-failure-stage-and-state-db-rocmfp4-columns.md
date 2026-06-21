@@ -2,7 +2,8 @@
 date: 2026-06-21
 sequence: 016
 slug: preflight-failure-stage-and-state-db-rocmfp4-columns
-status: proposed
+status: implemented
+implemented_by_commit: c8d45e93282c11f77edf3c049fddfc29805e08e3
 parent: 2026-06-21-014-rocmfp4-auto-bump
 ---
 
