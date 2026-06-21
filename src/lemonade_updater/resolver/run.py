@@ -56,6 +56,10 @@ class ResolutionConfig(BaseModel):
     Attributes:
         llm_model: Model name passed to ``litellm.completion`` as
             ``model=...`` (e.g. ``"gpt-4o-mini"``).
+        llm_api_key: Optional API key passed to ``litellm.completion``
+            as ``api_key=...``. When ``None`` litellm falls back to
+            its own env-var lookups (``OPENAI_API_KEY``,
+            ``MINIMAX_API_KEY``, etc.).
         tool_call_budget: Max tool calls per conflict attempt.
             Defaults to 15 per CONTEXT.md.
         max_attempts: Max attempts (1 initial + retries) on Gate A
@@ -65,6 +69,10 @@ class ResolutionConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     llm_model: str = Field(description="Model name for litellm.completion.")
+    llm_api_key: str | None = Field(
+        default=None,
+        description="API key for litellm.completion; None lets litellm use env vars.",
+    )
     tool_call_budget: int = Field(
         default=15,
         description="Maximum tool calls per conflict attempt (default 15 per CONTEXT.md).",
@@ -117,10 +125,16 @@ def _run_single_attempt(
                 f"tool-call budget ({config.tool_call_budget}) exhausted for {conflicted_path}"
             )
 
+        completion_kwargs: dict[str, Any] = {
+            "model": config.llm_model,
+            "messages": local_messages,
+            "tools": tools_payload,
+        }
+        if config.llm_api_key:
+            completion_kwargs["api_key"] = config.llm_api_key
+
         response = litellm.completion(  # type: ignore[reportUnknownMemberType]
-            model=config.llm_model,
-            messages=local_messages,
-            tools=tools_payload,
+            **completion_kwargs,
         )
         state = parse_response(response)
 

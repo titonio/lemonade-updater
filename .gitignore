@@ -29,3 +29,4 @@ fixtures/lemonade/
 .idea/
 .DS_Store
 *.swp
+config.ini

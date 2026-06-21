@@ -52,16 +52,19 @@ DEFAULT_MODE: ProfileMode = "fixture"
 class LLMConfig(BaseModel):
     """LLM settings for the resolver.
 
-    Slice 013 introduces a single ``model`` field. The operator edits
+    Slice 013 introduces a ``model`` field. The operator edits
     ``[llm] model = ...`` in config.ini to switch providers without
-    touching code. Future slices may add ``temperature``,
-    ``max_tokens``, etc. -- but per the slice spec, only the model
-    name is in scope here.
+    touching code. Optional ``api_key`` lets the operator keep the
+    credential in config.ini instead of an env var; when set it is
+    forwarded to ``litellm.completion`` as ``api_key=...``. Litellm's
+    own env-var lookups (e.g. ``OPENAI_API_KEY``, ``MINIMAX_API_KEY``)
+    still take precedence when ``api_key`` is left blank.
     """
 
     model_config = ConfigDict(frozen=True)
 
     model: str = DEFAULT_LLM_MODEL
+    api_key: str | None = None
 
 
 class Config(BaseModel):
@@ -178,10 +181,16 @@ def load_config(path: Path) -> Config:
     # Slice 013: LLM model name. Default gpt-4o-mini so existing
     # deployments see no change unless the operator opts in.
     llm_model = DEFAULT_LLM_MODEL
-    if parser.has_section("llm") and parser.has_option("llm", "model"):
-        raw = parser.get("llm", "model").strip()
-        if raw:
-            llm_model = raw
+    llm_api_key: str | None = None
+    if parser.has_section("llm"):
+        if parser.has_option("llm", "model"):
+            raw = parser.get("llm", "model").strip()
+            if raw:
+                llm_model = raw
+        if parser.has_option("llm", "api_key"):
+            raw = parser.get("llm", "api_key").strip()
+            if raw:
+                llm_api_key = raw
 
     return Config(
         lemonade_repo_path=repo_path,
@@ -189,5 +198,5 @@ def load_config(path: Path) -> Config:
         compose_file=compose_file,
         smoke_base_url=smoke_base_url,
         mode=mode,
-        llm=LLMConfig(model=llm_model),
+        llm=LLMConfig(model=llm_model, api_key=llm_api_key),
     )

@@ -948,6 +948,7 @@ def run_workflow(
         # ``load_config``).
         resolution_config = ResolutionConfig(
             llm_model=config.llm.model,
+            llm_api_key=config.llm.api_key,
             tool_call_budget=DEFAULT_TOOL_CALL_BUDGET,
             max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
         )
