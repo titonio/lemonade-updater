@@ -234,6 +234,41 @@ def get_last_successful_upstream_sha(path: Path) -> str | None:
     return row[0]
 
 
+def get_last_successful_rocmfp4_sha(path: Path) -> str | None:
+    """Return the ``rocmfp4_sha_after`` of the most recent successful Run.
+
+    Used by slice 017's rocmfp4 smoke gate: the orchestrator compares
+    ``rocmfp4_sha_after`` of THIS Run to the most-recent successful
+    Run's ``rocmfp4_sha_after`` (which is the prior Run's "after").
+    A difference means the ROCmFP4 upstream moved and the staging
+    step produced a new build, so the rocmfp4 smoke should fire.
+
+    Args:
+        path: SQLite database file. Schema is created if absent.
+
+    Returns:
+        The ``rocmfp4_sha_after`` string from the most recent row with
+        ``outcome = 'success'`` (by ``started_at`` descending), or
+        ``None`` if no such row exists or the column is NULL.
+    """
+    init_db(path)
+
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT rocmfp4_sha_after FROM runs
+            WHERE outcome = ? AND rocmfp4_sha_after IS NOT NULL
+            ORDER BY started_at DESC, id DESC
+            LIMIT 1
+            """,
+            (OUTCOME_SUCCESS,),
+        ).fetchone()
+
+    if row is None:
+        return None
+    return row[0]
+
+
 def list_recent_runs(
     path: Path,
     *,

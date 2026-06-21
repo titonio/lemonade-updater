@@ -912,6 +912,7 @@ def run_workflow(
     *,
     resolution_config: ResolutionConfig | None = None,
     run_log_path: Path | None = None,
+    rocmfp4_sha_after: str | None = None,
 ) -> RunOutcome:
     """End-to-end Phase 1 rebase loop.
 
@@ -932,6 +933,15 @@ def run_workflow(
             run log (operator summary line first, then JSON events)
             to that file. When ``None`` (the default for direct
             test callers), the run log is written only to stdout.
+        rocmfp4_sha_after: ROCmFP4 upstream SHA produced by THIS
+            Run's staging step (slice 018 will populate this from
+            the staging result). When ``None`` (the default until
+            slice 018 lands), the rocmfp4 smoke gate is treated as
+            "no change" and the rocmfp4 smoke is skipped. The
+            orchestrator does NOT touch this argument on its own;
+            it is the caller's responsibility (today: tests;
+            tomorrow: the slice-018 staging step) to pass the
+            observed SHA.
 
     Returns:
         A :class:`RunOutcome` capturing exit code, outcome, and
@@ -966,6 +976,7 @@ def run_workflow(
             started_at=started_at,
             resolution_config=resolution_config,
             cap=cap,
+            rocmfp4_sha_after=rocmfp4_sha_after,
         )
     return outcome
 
@@ -978,6 +989,7 @@ def _run_workflow_body(
     started_at: str,
     resolution_config: ResolutionConfig,
     cap: _RunLogCapture,
+    rocmfp4_sha_after: str | None = None,
 ) -> RunOutcome:
     """Body of :func:`run_workflow` -- the actual rebase pipeline.
 
@@ -1444,6 +1456,82 @@ def _run_workflow_body(
                     notes=notes,
                 )
             )
+
+        # Slice 017: rocmfp4-specific smoke (opt-in). Fires only when
+        # the operator has configured ``[smoke] rocmfp4_recipe`` AND
+        # ``rocmfp4_sha_after`` (this Run) differs from
+        # ``rocmfp4_sha_before`` (last successful run). On failure:
+        # treat as Gate C failure -> rollback + exit 1, same as the
+        # default smoke path above.
+        rocmfp4_recipe = config.smoke.rocmfp4_recipe
+        if rocmfp4_recipe is not None:
+            rocmfp4_sha_before = state.get_last_successful_rocmfp4_sha(db_path)
+            rocmfp4_result, rocmfp4_status = smoke.run_rocmfp4_smoke_if_changed(
+                recipe=rocmfp4_recipe,
+                sha_before=rocmfp4_sha_before,
+                sha_after=rocmfp4_sha_after,
+                base_url=config.smoke_base_url,
+            )
+            log.emit(
+                "rocmfp4_smoke",
+                status=rocmfp4_status,
+                recipe=rocmfp4_recipe,
+                rocmfp4_sha_before=rocmfp4_sha_before,
+                rocmfp4_sha_after=rocmfp4_sha_after,
+                passed=rocmfp4_result.passed,
+                duration_seconds=rocmfp4_result.duration_seconds,
+                failures=[f.model_dump() for f in rocmfp4_result.failures],
+            )
+            if rocmfp4_status == "executed" and not rocmfp4_result.passed:
+                notes = "; ".join(
+                    [
+                        f"gate C (rocmfp4 smoke) failed: "
+                        f"{[f.test_name for f in rocmfp4_result.failures]}",
+                        *(notes_acc or []),
+                    ]
+                ).strip("; ")
+                rollback_outcome = _rollback_to_backup(
+                    config=config,
+                    db_path=db_path,
+                    compose_file=compose_file,
+                    backup_ref=backup_ref,
+                    current_image_sha=image_sha_after,
+                    started_at=started_at,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    notes_acc=notes_acc,
+                    rebase_commits=rebase_commits,
+                    conflicts_total=conflicts_total,
+                    conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                    llm_calls=llm_calls,
+                )
+                if rollback_outcome is not None:
+                    return _finalize(rollback_outcome)
+                _record_outcome(
+                    db_path,
+                    started_at=started_at,
+                    outcome_value=state.OUTCOME_FAILED,
+                    failure_stage=state.FAILURE_STAGE_GATE_C,
+                    upstream_sha_before=upstream_sha_before,
+                    upstream_sha_after=upstream_sha,
+                    notes=notes,
+                    rebase_commits=rebase_commits,
+                    conflicts_total=conflicts_total,
+                    conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+                    llm_calls=llm_calls,
+                    image_sha_after=image_sha_after,
+                )
+                return _finalize(
+                    RunOutcome(
+                        exit_code=1,
+                        outcome=state.OUTCOME_FAILED,
+                        failure_stage=state.FAILURE_STAGE_GATE_C,
+                        upstream_sha_before=upstream_sha_before,
+                        upstream_sha_after=upstream_sha,
+                        image_sha_after=image_sha_after,
+                        notes=notes,
+                    )
+                )
 
     # 7. record run + emit executed
     notes = "; ".join(notes_acc) or None

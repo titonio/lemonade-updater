@@ -208,6 +208,73 @@ def run_tests(tests: list[SmokeTest], base_url: str) -> SmokeResult:
     )
 
 
+def run_rocmfp4_smoke_if_changed(
+    recipe: str | None,
+    sha_before: str | None,
+    sha_after: str | None,
+    base_url: str,
+) -> tuple[SmokeResult, str]:
+    """Execute the rocmfp4-specific smoke, gated on a SHA delta.
+
+    Slice 017 wires an opt-in rocmfp4 smoke probe. The probe fires
+    ``POST /v1/chat/completions`` against ``base_url`` with the named
+    ``recipe`` in the request body. The probe runs only when both
+    conditions hold:
+
+    1. ``recipe`` is a non-empty string (operator opted in via
+       ``[smoke] rocmfp4_recipe = ...`` in config.ini).
+    2. ``sha_after != sha_before`` for this Run (i.e. the ROCmFP4
+       upstream actually moved and the staging step would have
+       produced a new build).
+
+    Args:
+        recipe: Recipe name (e.g. ``"Qwen3.6-27B-ROCmFP4"``), or
+            ``None`` / empty when the operator has not configured
+            a rocmfp4 smoke.
+        sha_before: ROCmFP4 upstream SHA before this Run.
+        sha_after: ROCmFP4 upstream SHA after this Run's staging
+            step. ``None`` when staging did not run.
+        base_url: Base URL of the running lemonade server (e.g.
+            ``http://localhost:13305``).
+
+    Returns:
+        A ``(SmokeResult, status)`` tuple. ``status`` is one of:
+
+        - ``"skipped"`` -- the probe was not executed (recipe
+          absent or SHAs match). The returned ``SmokeResult`` is
+          a passing empty result.
+        - ``"executed"`` -- the probe was executed. The returned
+          ``SmokeResult`` reports pass/fail normally.
+    """
+    if not recipe:
+        return (
+            SmokeResult(passed=True, failures=[], duration_seconds=0.0),
+            "skipped",
+        )
+    if sha_before is not None and sha_before == sha_after:
+        return (
+            SmokeResult(passed=True, failures=[], duration_seconds=0.0),
+            "skipped",
+        )
+    # Fire the rocmfp4 smoke: POST /v1/chat/completions with the
+    # recipe name. Use a minimal prompt; the runner only checks
+    # the status code.
+    test = SmokeTest(
+        name=f"rocmfp4-{recipe}",
+        method="POST",
+        path="/v1/chat/completions",
+        body={
+            "model": recipe,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+        },
+        expected_status=200,
+        timeout_seconds=10.0,
+    )
+    result = run_tests([test], base_url)
+    return (result, "executed")
+
+
 __all__ = [
     "Method",
     "SmokeTest",
@@ -215,4 +282,5 @@ __all__ = [
     "SmokeResult",
     "load_tests",
     "run_tests",
+    "run_rocmfp4_smoke_if_changed",
 ]

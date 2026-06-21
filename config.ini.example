@@ -16,6 +16,13 @@ file = compose.yaml
 [smoke]
 base_url = http://localhost:13305
 
+# Slice 017: opt-in rocmfp4-specific smoke probe. When set, the
+# orchestrator fires a POST /v1/chat/completions against the named
+# recipe AFTER the default smoke, ONLY when rocmfp4_sha_after differs
+# from rocmfp4_sha_before this Run. Leave blank (or omit) to skip the
+# rocmfp4 smoke entirely.
+# rocmfp4_recipe = Qwen3.6-27B-ROCmFP4
+
 # Slice 012: profile mode. ``fixture`` (default) targets the local
 # test fixture; ``production`` targets the operator's real fork. The
 # orchestrator does not branch on this -- it just records intent so
@@ -28,6 +35,12 @@ mode = fixture
 # resolution. Default ``gpt-4o-mini`` matches the prior hard-coded
 # constant so existing deployments see no change. Operators can swap
 # in any model id that litellm routes -- e.g. ``anthropic/claude-3-5-sonnet``,
-# ``minimax/minimax-M3``, ``ollama/llama3``, etc. -- without editing code.
+# ``MiniMax/MiniMax-M3``, ``ollama/llama3``, etc. -- without editing code.
 [llm]
-model = gpt-4o-mini
+model = MiniMax/MiniMax-M3
+# Optional API key. When set it is forwarded to ``litellm.completion``
+# as ``api_key=...``. Leave blank (or omit) to let litellm fall back
+# to its own env-var lookups (``OPENAI_API_KEY``, ``MINIMAX_API_KEY``,
+# ``ANTHROPIC_API_KEY``, etc.). Avoid committing this file when this
+# key is populated.
+api_key =

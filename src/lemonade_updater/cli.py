@@ -273,6 +273,31 @@ def _do_dry_run(config: Config, db_path: Path, *, verbose: bool) -> int:
         would_conflict=would_conflict,
     )
 
+    # Slice 017: emit a ``rocmfp4_smoke`` planning event. ``planned``
+    # when the operator has configured a recipe (the run would fire
+    # the rocmfp4-specific smoke after the default smoke); ``skipped``
+    # otherwise. The actual SHA-delta gate is enforced by the smoke
+    # runner at run time (see ``smoke.run_rocmfp4_smoke_if_changed``).
+    if config.smoke.rocmfp4_recipe:
+        log.emit(
+            "rocmfp4_smoke",
+            level="info",
+            status="planned",
+            recipe=config.smoke.rocmfp4_recipe,
+            reason=(
+                "recipe configured; will run after default smoke when "
+                "rocmfp4_sha_after != rocmfp4_sha_before"
+            ),
+        )
+    else:
+        log.emit(
+            "rocmfp4_smoke",
+            level="info",
+            status="skipped",
+            recipe=None,
+            reason="no [smoke] rocmfp4_recipe configured",
+        )
+
     if verbose:
         click.echo(f"would rebase {config.lemonade_rebase_branch} onto {upstream_sha[:7]}")
         if would_conflict:

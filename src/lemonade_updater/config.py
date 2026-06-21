@@ -67,6 +67,22 @@ class LLMConfig(BaseModel):
     api_key: str | None = None
 
 
+class SmokeConfig(BaseModel):
+    """Smoke-runner settings (slice 017).
+
+    Slice 017 introduces an opt-in rocmfp4-specific smoke probe. When
+    the operator sets ``[smoke] rocmfp4_recipe = <name>`` in
+    config.ini the orchestrator fires a ``POST /v1/chat/completions``
+    against that recipe after the default smoke, gated on a SHA delta
+    in state.db. When the key is absent or empty the field is
+    ``None`` and the orchestrator never fires a rocmfp4 smoke.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    rocmfp4_recipe: str | None = None
+
+
 class Config(BaseModel):
     """Validated configuration for lemonade-updater.
 
@@ -98,6 +114,7 @@ class Config(BaseModel):
     smoke_base_url: str = DEFAULT_SMOKE_BASE_URL
     mode: ProfileMode = DEFAULT_MODE
     llm: LLMConfig = LLMConfig()
+    smoke: SmokeConfig = SmokeConfig()
 
 
 def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
@@ -168,6 +185,13 @@ def load_config(path: Path) -> Config:
         if raw:
             smoke_base_url = raw
 
+    # Slice 017: opt-in rocmfp4 recipe name. Absent or empty -> None.
+    rocmfp4_recipe: str | None = None
+    if parser.has_section("smoke") and parser.has_option("smoke", "rocmfp4_recipe"):
+        raw = parser.get("smoke", "rocmfp4_recipe").strip()
+        if raw:
+            rocmfp4_recipe = raw
+
     # Slice 012: profile mode (fixture/production). Default fixture for
     # safety. Invalid values are caught by pydantic on the next line
     # and surface as a ``ValidationError`` (which the CLI converts to
@@ -199,4 +223,5 @@ def load_config(path: Path) -> Config:
         smoke_base_url=smoke_base_url,
         mode=mode,
         llm=LLMConfig(model=llm_model, api_key=llm_api_key),
+        smoke=SmokeConfig(rocmfp4_recipe=rocmfp4_recipe),
     )
