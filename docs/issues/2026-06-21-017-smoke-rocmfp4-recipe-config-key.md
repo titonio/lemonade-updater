@@ -2,8 +2,9 @@
 date: 2026-06-21
 sequence: 017
 slug: smoke-rocmfp4-recipe-config-key
-status: proposed
+status: implemented
 parent: 2026-06-21-014-rocmfp4-auto-bump
+implemented_by_commit: 347d9a0
 ---
 
 # `[smoke] rocmfp4_recipe` config key + smoke runner wiring
