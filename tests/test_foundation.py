@@ -136,6 +136,8 @@ def _expected_columns() -> set[str]:
         "upstream_sha_after",
         "image_sha_before",
         "image_sha_after",
+        "rocmfp4_sha_before",
+        "rocmfp4_sha_after",
         "rebase_commits",
         "conflicts_total",
         "conflicts_resolved_by_llm",

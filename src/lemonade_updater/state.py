@@ -32,6 +32,7 @@ FAILURE_STAGE_GATE_A = "gate_a"
 FAILURE_STAGE_GATE_B = "gate_b"
 FAILURE_STAGE_GATE_C = "gate_c"
 FAILURE_STAGE_ROLLBACK = "rollback"
+FAILURE_STAGE_PREFLIGHT = "preflight"
 
 # Columns documented in the PRD for the runs table. The order here is
 # the on-disk column order; ``record_run`` inserts by name.
@@ -45,6 +46,8 @@ _RUNS_COLUMNS: tuple[str, ...] = (
     "upstream_sha_after",
     "image_sha_before",
     "image_sha_after",
+    "rocmfp4_sha_before",
+    "rocmfp4_sha_after",
     "rebase_commits",
     "conflicts_total",
     "conflicts_resolved_by_llm",
@@ -63,6 +66,8 @@ CREATE TABLE IF NOT EXISTS runs (
     upstream_sha_after      TEXT,
     image_sha_before        TEXT,
     image_sha_after         TEXT,
+    rocmfp4_sha_before      TEXT,
+    rocmfp4_sha_after       TEXT,
     rebase_commits          INTEGER NOT NULL DEFAULT 0,
     conflicts_total         INTEGER NOT NULL DEFAULT 0,
     conflicts_resolved_by_llm INTEGER NOT NULL DEFAULT 0,
@@ -71,12 +76,36 @@ CREATE TABLE IF NOT EXISTS runs (
 )
 """
 
+# Columns added in slice 016 via additive ``ALTER TABLE ADD COLUMN``
+# migration. The migration is safe to run repeatedly: it only adds
+# columns that are not already present.
+_SLICE_016_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("rocmfp4_sha_before", "TEXT"),
+    ("rocmfp4_sha_after", "TEXT"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add slice-016 columns to an existing ``runs`` table if missing.
+
+    Idempotent: inspects ``PRAGMA table_info(runs)`` and only issues
+    ``ALTER TABLE`` for columns not already present. Pre-existing
+    rows are untouched (NULL by default).
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+    for name, decl in _SLICE_016_MIGRATION_COLUMNS:
+        if name in existing:
+            continue
+        conn.execute(f"ALTER TABLE runs ADD COLUMN {name} {decl}")
+
 
 def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     """Create the runs schema at ``path`` if it does not already exist.
 
     Idempotent: calling this on an already-initialised database is a
-    no-op (uses ``CREATE TABLE IF NOT EXISTS``).
+    no-op (uses ``CREATE TABLE IF NOT EXISTS``) followed by an
+    additive migration that adds any slice-016 columns missing from
+    an older ``runs`` table.
 
     Args:
         path: Path to the SQLite database file. Parent directories
@@ -85,6 +114,7 @@ def init_db(path: Path = DEFAULT_DB_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as conn:
         conn.executescript(_DDL)
+        _migrate(conn)
         conn.commit()
 
 
@@ -99,6 +129,8 @@ def record_run(
     upstream_sha_after: str | None = None,
     image_sha_before: str | None = None,
     image_sha_after: str | None = None,
+    rocmfp4_sha_before: str | None = None,
+    rocmfp4_sha_after: str | None = None,
     rebase_commits: int = 0,
     conflicts_total: int = 0,
     conflicts_resolved_by_llm: int = 0,
@@ -122,6 +154,11 @@ def record_run(
         upstream_sha_after: Upstream HEAD after the Rebase.
         image_sha_before: Versioned tag of the running image before.
         image_sha_after: Versioned tag of the built image after.
+        rocmfp4_sha_before: ROCmFP4 upstream SHA before the staging step.
+            ``None`` when the ROCmFP4 pipeline is not configured.
+        rocmfp4_sha_after: ROCmFP4 upstream SHA after a successful staging
+            step. ``None`` when the pipeline did not run or staging
+            failed before commit.
         rebase_commits: Number of upstream commits applied.
         conflicts_total: Total conflicts produced by the Rebase.
         conflicts_resolved_by_llm: Conflicts resolved by the LLM.
@@ -142,6 +179,8 @@ def record_run(
         "upstream_sha_after": upstream_sha_after,
         "image_sha_before": image_sha_before,
         "image_sha_after": image_sha_after,
+        "rocmfp4_sha_before": rocmfp4_sha_before,
+        "rocmfp4_sha_after": rocmfp4_sha_after,
         "rebase_commits": rebase_commits,
         "conflicts_total": conflicts_total,
         "conflicts_resolved_by_llm": conflicts_resolved_by_llm,
@@ -207,11 +246,11 @@ def list_recent_runs(
     Each dict has the same keys as the ``runs`` table columns
     (``id``, ``started_at``, ``finished_at``, ``outcome``,
     ``failure_stage``, ``upstream_sha_before``, ``upstream_sha_after``,
-    ``image_sha_before``, ``image_sha_after``, ``rebase_commits``,
-    ``conflicts_total``, ``conflicts_resolved_by_llm``, ``llm_calls``,
-    ``notes``). Returned in reverse-chronological order (newest first).
-    The ``status`` and ``history`` subcommands use this to render a
-    human-readable table.
+    ``image_sha_before``, ``image_sha_after``, ``rocmfp4_sha_before``,
+    ``rocmfp4_sha_after``, ``rebase_commits``, ``conflicts_total``,
+    ``conflicts_resolved_by_llm``, ``llm_calls``, ``notes``). Returned
+    in reverse-chronological order (newest first). The ``status`` and
+    ``history`` subcommands use this to render a human-readable table.
 
     Args:
         path: SQLite database file. Schema is created if absent.

@@ -92,13 +92,20 @@ def _short_sha(sha: str | None) -> str:
 def _format_runs_table(runs: list[dict[str, Any]]) -> str:
     """Render a list of run dicts as a fixed-width human-readable table.
 
-    Columns: id, started_at, outcome, failure_stage, upstream_sha, image_sha.
-    Plain text alignment — no external dep (per the issue spec).
+    Columns: id, started_at, outcome, failure_stage, upstream_sha, image_sha,
+    rocmfp4_sha. Plain text alignment — no external dep (per the issue spec).
+    The rocmfp4_sha column is the ``rocmfp4_sha_after`` value (or
+    ``rocmfp4_sha_before`` when ``after`` is NULL, e.g. a failed preflight
+    run that never produced a new SHA) and is truncated to 7 chars to
+    match the ``upstream_sha_after`` display rule.
     """
-    headers = ("id", "started_at", "outcome", "stage", "upstream", "image")
+    headers = ("id", "started_at", "outcome", "stage", "upstream", "image", "rocmfp4")
     rows: list[tuple[str, ...]] = [headers]
     for run in runs:
         image_sha = run.get("image_sha_after") or run.get("image_sha_before") or "-"
+        rocmfp4_sha = (
+            run.get("rocmfp4_sha_after") or run.get("rocmfp4_sha_before") or "-"
+        )
         rows.append(
             (
                 str(run.get("id", "-")),
@@ -107,6 +114,7 @@ def _format_runs_table(runs: list[dict[str, Any]]) -> str:
                 str(run.get("failure_stage") or "-"),
                 _short_sha(run.get("upstream_sha_after")),
                 _short_sha(image_sha),
+                _short_sha(rocmfp4_sha),
             )
         )
 
