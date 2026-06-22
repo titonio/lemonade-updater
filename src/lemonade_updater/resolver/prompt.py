@@ -77,7 +77,18 @@ _SYSTEM_PROMPT = (
     "copy with the read-only tools to understand the conflict, then "
     "respond with the fully resolved file contents as plain text. "
     "Do not include any commentary, code fences, or markers in your final "
-    "answer; the orchestrator writes your response verbatim to disk."
+    "answer; the orchestrator writes your response verbatim to disk. "
+    "Special guidance for two paths: "
+    "(1) src/cpp/resources/backend_versions.json is a semantic JSON file; "
+    "the llamacpp-rocmfp4.rocm field is checked at install time by "
+    "install_from_github(), so a resolved conflict must still parse as "
+    "valid JSON and preserve the structure of the file (do not invent or "
+    "drop fields). "
+    "(2) contrib/rocmfp4/ holds staged artifacts (the llama-rocmfp4-server "
+    "binary, libggml/libllama/libmtmd shared libraries, and a version.txt) "
+    "that the Dockerfile COPYs into the image; treat the directory as a "
+    "deployment artifact and never wipe or rewrite the staged files in a "
+    "conflict resolution."
 )
 
 

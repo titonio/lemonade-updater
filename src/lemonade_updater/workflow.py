@@ -46,7 +46,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lemonade_updater import backup, deploy, git_ops, images, log, smoke, state
+from lemonade_updater import backup, deploy, git_ops, images, log, rocmfp4, smoke, state
 from lemonade_updater.build import BuildResult, binary_sanity, docker_build, host_build
 from lemonade_updater.config import Config
 from lemonade_updater.errors import (
@@ -561,6 +561,8 @@ def _record_outcome(
     conflicts_resolved_by_llm: int = 0,
     llm_calls: int = 0,
     image_sha_after: str | None = None,
+    rocmfp4_sha_before: str | None = None,
+    rocmfp4_sha_after: str | None = None,
 ) -> None:
     """Emit ``record_run`` and log ``record_run`` event."""
     state.record_run(
@@ -576,6 +578,8 @@ def _record_outcome(
         conflicts_resolved_by_llm=conflicts_resolved_by_llm,
         llm_calls=llm_calls,
         image_sha_after=image_sha_after,
+        rocmfp4_sha_before=rocmfp4_sha_before,
+        rocmfp4_sha_after=rocmfp4_sha_after,
         notes=notes,
     )
     log.emit(
@@ -584,6 +588,8 @@ def _record_outcome(
         failure_stage=failure_stage,
         upstream_sha_after=upstream_sha_after,
         image_sha_after=image_sha_after,
+        rocmfp4_sha_before=rocmfp4_sha_before,
+        rocmfp4_sha_after=rocmfp4_sha_after,
     )
 
 
@@ -1176,6 +1182,56 @@ def _run_workflow_body(
 
         repair = _noop_with_log
 
+    # 4b. ROCmFP4 staging (slice 018). Pre-Gate-A preflight step.
+    # Invokes scripts/build-llamacpp-rocmfp4/build-and-stage.sh on
+    # the lemonade repo root, reads contrib/rocmfp4/version.txt,
+    # writes the new value into src/cpp/resources/backend_versions.json
+    # ``llamacpp-rocmfp4.rocm``, and authors a
+    # ``chore(rocmfp4): bump to <version>`` commit on the fork's
+    # branch head. Opt-in via ``[rocmfp4] enabled = true`` in
+    # config.ini; runs by default to honor the PRD's always-fresh
+    # posture per ADR-0006. On staging failure: clear
+    # contrib/rocmfp4/*, record outcome=failed stage=preflight,
+    # exit 1, **no Rollback** (the rebased branch state is
+    # preserved so the next Run can retry without redoing conflict
+    # resolution).
+    rocmfp4_sha_before = state.get_last_successful_rocmfp4_sha(db_path)
+    rocmfp4_result = rocmfp4.stage(
+        config.lemonade_repo_path, enabled=config.rocmfp4.enabled
+    )
+    if not rocmfp4_result.success:
+        notes = "; ".join(
+            [
+                "rocmfp4 staging failed (preflight)",
+                *(notes_acc or []),
+            ]
+        ).strip("; ")
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_PREFLIGHT,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+            rocmfp4_sha_before=rocmfp4_sha_before,
+            rocmfp4_sha_after=None,
+        )
+        return _finalize(
+            RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_PREFLIGHT,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                notes=notes,
+            )
+        )
+
     build_result = _run_gate_a_with_retries(
         repo_path=config.lemonade_repo_path,
         conflict_repair_callback=repair,
@@ -1200,6 +1256,8 @@ def _run_workflow_body(
             conflicts_total=conflicts_total,
             conflicts_resolved_by_llm=conflicts_resolved_by_llm,
             llm_calls=llm_calls,
+            rocmfp4_sha_before=rocmfp4_sha_before,
+            rocmfp4_sha_after=rocmfp4_result.rocmfp4_sha,
         )
         return _finalize(
             RunOutcome(
@@ -1466,7 +1524,7 @@ def _run_workflow_body(
         rocmfp4_recipe = config.smoke.rocmfp4_recipe
         if rocmfp4_recipe is not None:
             rocmfp4_sha_before = state.get_last_successful_rocmfp4_sha(db_path)
-            rocmfp4_result, rocmfp4_status = smoke.run_rocmfp4_smoke_if_changed(
+            rocmfp4_smoke_result, rocmfp4_status = smoke.run_rocmfp4_smoke_if_changed(
                 recipe=rocmfp4_recipe,
                 sha_before=rocmfp4_sha_before,
                 sha_after=rocmfp4_sha_after,
@@ -1478,15 +1536,15 @@ def _run_workflow_body(
                 recipe=rocmfp4_recipe,
                 rocmfp4_sha_before=rocmfp4_sha_before,
                 rocmfp4_sha_after=rocmfp4_sha_after,
-                passed=rocmfp4_result.passed,
-                duration_seconds=rocmfp4_result.duration_seconds,
-                failures=[f.model_dump() for f in rocmfp4_result.failures],
+                passed=rocmfp4_smoke_result.passed,
+                duration_seconds=rocmfp4_smoke_result.duration_seconds,
+                failures=[f.model_dump() for f in rocmfp4_smoke_result.failures],
             )
-            if rocmfp4_status == "executed" and not rocmfp4_result.passed:
+            if rocmfp4_status == "executed" and not rocmfp4_smoke_result.passed:
                 notes = "; ".join(
                     [
                         f"gate C (rocmfp4 smoke) failed: "
-                        f"{[f.test_name for f in rocmfp4_result.failures]}",
+                        f"{[f.test_name for f in rocmfp4_smoke_result.failures]}",
                         *(notes_acc or []),
                     ]
                 ).strip("; ")
@@ -1548,6 +1606,8 @@ def _run_workflow_body(
         conflicts_resolved_by_llm=conflicts_resolved_by_llm,
         llm_calls=llm_calls,
         image_sha_after=image_sha_after,
+        rocmfp4_sha_before=rocmfp4_sha_before,
+        rocmfp4_sha_after=rocmfp4_result.rocmfp4_sha,
     )
     log.emit(
         "executed",
@@ -1556,6 +1616,8 @@ def _run_workflow_body(
         rebase_commits=rebase_commits,
         conflicts_total=conflicts_total,
         image_sha_after=image_sha_after,
+        rocmfp4_sha_before=rocmfp4_sha_before,
+        rocmfp4_sha_after=rocmfp4_result.rocmfp4_sha,
     )
     return _finalize(
         RunOutcome(

@@ -83,6 +83,22 @@ class SmokeConfig(BaseModel):
     rocmfp4_recipe: str | None = None
 
 
+class RocmFP4Config(BaseModel):
+    """ROCmFP4 staging settings (slice 018).
+
+    Slice 018 inserts a pre-Gate-A preflight step that runs the
+    upstream ``scripts/build-llamacpp-rocmfp4/build-and-stage.sh`` and
+    authors a ``chore(rocmfp4): bump to <version>`` commit on the
+    fork. This is opt-in: set ``[rocmfp4] enabled = true`` in
+    config.ini to enable the step. The default is ``False`` so
+    existing deployments see no change.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = False
+
+
 class Config(BaseModel):
     """Validated configuration for lemonade-updater.
 
@@ -115,6 +131,7 @@ class Config(BaseModel):
     mode: ProfileMode = DEFAULT_MODE
     llm: LLMConfig = LLMConfig()
     smoke: SmokeConfig = SmokeConfig()
+    rocmfp4: RocmFP4Config = RocmFP4Config()
 
 
 def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
@@ -192,6 +209,15 @@ def load_config(path: Path) -> Config:
         if raw:
             rocmfp4_recipe = raw
 
+    # Slice 018: opt-in rocmfp4 staging step. Absent or empty/false
+    # -> False. The operator must explicitly set
+    # ``[rocmfp4] enabled = true`` in config.ini to enable it.
+    rocmfp4_enabled = False
+    if parser.has_section("rocmfp4") and parser.has_option("rocmfp4", "enabled"):
+        raw = parser.get("rocmfp4", "enabled").strip().lower()
+        if raw in ("true", "1", "yes", "on"):
+            rocmfp4_enabled = True
+
     # Slice 012: profile mode (fixture/production). Default fixture for
     # safety. Invalid values are caught by pydantic on the next line
     # and surface as a ``ValidationError`` (which the CLI converts to
@@ -224,4 +250,5 @@ def load_config(path: Path) -> Config:
         mode=mode,
         llm=LLMConfig(model=llm_model, api_key=llm_api_key),
         smoke=SmokeConfig(rocmfp4_recipe=rocmfp4_recipe),
+        rocmfp4=RocmFP4Config(enabled=rocmfp4_enabled),
     )
