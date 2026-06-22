@@ -4,6 +4,7 @@ sequence: 015
 slug: rocmfp4-glossary-and-adrs
 status: implemented
 parent: 2026-06-21-014-rocmfp4-auto-bump
+implemented_by_commit: cb1f85a
 ---
 
 # Glossary + ADR docs for ROCmFP4 pipeline
