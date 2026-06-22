@@ -194,6 +194,8 @@ def test_rocmfp4_stage_run_authors_bump_commit(tmp_path: Path) -> None:
             return _fake_completed(returncode=0, stdout="", stderr="")
         if "add" in cmd:
             return _fake_completed(returncode=0)
+        if "clean" in cmd:
+            return _fake_completed(returncode=0, stdout="", stderr="")
         return cast(Any, real_run(cmd, *args, **kwargs))
 
     with patch.object(subprocess, "run", side_effect=fake_run):
@@ -211,6 +213,255 @@ def test_rocmfp4_stage_run_authors_bump_commit(tmp_path: Path) -> None:
     # Agent identity is set via -c env-equivalent flags.
     assert "-c" in commit_cmd and "user.name=lemonade-updater" in commit_cmd
     assert "-c" in commit_cmd and "user.email=lemonade-updater@localhost" in commit_cmd
+
+
+def test_rocmfp4_stage_run_treats_nothing_to_commit_as_success(
+    tmp_path: Path,
+) -> None:
+    """Regression: when the staged version already matches HEAD, git commit
+    exits non-zero with "nothing to commit". The orchestrator must treat
+    this as a successful no-op bump (committed=False), not a preflight
+    failure.
+    """
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--initial-branch=main"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "fixture@example.com"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Fixture"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    contrib = fork / "contrib" / "rocmfp4"
+    contrib.mkdir(parents=True)
+    (contrib / "version.txt").write_text("b1293\n", encoding="utf-8")
+    resources = fork / "src" / "cpp" / "resources"
+    resources.mkdir(parents=True)
+    backend_versions = resources / "backend_versions.json"
+    backend_versions.write_text(
+        '{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "commit", "--quiet", "-m", "initial"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        # Build-and-stage shell invocation: succeeds, so contrib/rocmfp4
+        # is populated (but in this test it's already on disk).
+        if cmd[0] == "bash":
+            return _fake_completed(returncode=0)
+        # git clean of untracked files in contrib/rocmfp4: succeeds.
+        if cmd[:2] == ["git", "clean"]:
+            return _fake_completed(returncode=0)
+        # git add of backend_versions.json: succeeds (no-op add).
+        if cmd[:2] == ["git", "-c"] and "add" in cmd:
+            return _fake_completed(returncode=0)
+        # git commit of the bump: real git exits 1 with "nothing to
+        # commit" when the staged value already matches HEAD.
+        if cmd[:2] == ["git", "-c"] and "commit" in cmd:
+            return _fake_completed(
+                returncode=1,
+                stdout="",
+                stderr="On branch rocmfp4\nnothing to commit, working tree clean\n",
+            )
+        return _fake_completed(returncode=0)
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        result = rocmfp4.stage(fork, rocmfp4_upstream_sha="abc1234")
+
+    assert result.success is True
+    assert result.committed is False
+    assert result.version == "b1293"
+    assert result.rocmfp4_sha == "abc1234"
+
+
+def test_rocmfp4_stage_run_cleans_untracked_contrib_files(
+    tmp_path: Path,
+) -> None:
+    """Regression: ROCm runtime libs generate files in contrib/rocmfp4/rocm-libs/
+    on first load (.hipInfo, cmake/, etc.). Without ``git clean``, the
+    subsequent ``git commit`` exits 1 with "nothing added to commit but
+    untracked files present" -- falsely triggering preflight failure.
+    """
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--initial-branch=main"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "fixture@example.com"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Fixture"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    contrib = fork / "contrib" / "rocmfp4"
+    contrib.mkdir(parents=True)
+    (contrib / "version.txt").write_text("b1301\n", encoding="utf-8")
+    resources = fork / "src" / "cpp" / "resources"
+    resources.mkdir(parents=True)
+    backend_versions = resources / "backend_versions.json"
+    backend_versions.write_text(
+        json.dumps({"llamacpp-rocmfp4": {"rocm": "b1293"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        calls.append(cmd)
+        if cmd[0] == "bash":
+            return _fake_completed(returncode=0)
+        if "clean" in cmd:
+            return _fake_completed(returncode=0, stdout="", stderr="")
+        if "add" in cmd:
+            return _fake_completed(returncode=0)
+        if "commit" in cmd:
+            return _fake_completed(returncode=0, stdout="", stderr="")
+        return _fake_completed(returncode=0)
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        rocmfp4.stage(fork, rocmfp4_upstream_sha="abc1234")
+
+    clean_calls = [c for c in calls if c[:2] == ["git", "clean"]]
+    assert clean_calls, f"expected git clean, got {calls}"
+    assert "contrib/rocmfp4" in clean_calls[0]
+
+
+def test_rocmfp4_stage_run_treats_nothing_added_to_commit_as_success(
+    tmp_path: Path,
+) -> None:
+    """Regression: when ``git clean`` is somehow skipped or untracked
+    files reappear, ``git commit`` may exit 1 with "nothing added to
+    commit but untracked files present". Treat this as a successful
+    no-op, same as the cleaner "nothing to commit" message.
+    """
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--initial-branch=main"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "fixture@example.com"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Fixture"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    contrib = fork / "contrib" / "rocmfp4"
+    contrib.mkdir(parents=True)
+    (contrib / "version.txt").write_text("b1293\n", encoding="utf-8")
+    resources = fork / "src" / "cpp" / "resources"
+    resources.mkdir(parents=True)
+    backend_versions = resources / "backend_versions.json"
+    backend_versions.write_text(
+        '{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "commit", "--quiet", "-m", "initial"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if cmd[0] == "bash":
+            return _fake_completed(returncode=0)
+        if cmd[:2] == ["git", "clean"]:
+            return _fake_completed(returncode=0)
+        if cmd[:2] == ["git", "-c"] and "add" in cmd:
+            return _fake_completed(returncode=0)
+        if cmd[:2] == ["git", "-c"] and "commit" in cmd:
+            return _fake_completed(
+                returncode=1,
+                stdout=(
+                    "On branch rocmfp4\n"
+                    "Untracked files:\n"
+                    "  contrib/rocmfp4/rocm-libs/.hipInfo\n"
+                    "nothing added to commit but untracked files present\n"
+                ),
+                stderr="",
+            )
+        return _fake_completed(returncode=0)
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        result = rocmfp4.stage(fork, rocmfp4_upstream_sha="abc1234")
+
+    assert result.success is True
+    assert result.committed is False
+    assert result.version == "b1293"
+
+
+def test_fetch_upstream_sha_parses_ls_remote_output() -> None:
+    """Regression: ``fetch_upstream_sha`` parses the standard
+    ``<sha>\\trefs/heads/<branch>`` output of ``git ls-remote``.
+    """
+    fake_stdout = (
+        "abc1234deadbeef\trefs/heads/mtp-rocmfp4-strix\n"
+        "ffff0000\trefs/heads/other-branch\n"
+    )
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        return _fake_completed(returncode=0, stdout=fake_stdout, stderr="")
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        sha = rocmfp4.fetch_upstream_sha()
+
+    assert sha == "abc1234deadbeef"
+
+
+def test_fetch_upstream_sha_returns_none_on_error() -> None:
+    """Regression: ``fetch_upstream_sha`` returns ``None`` and emits a
+    warning when ``git ls-remote`` fails (e.g. network error). The
+    orchestrator then falls back to ``"(unknown)"`` rather than
+    failing the whole Run.
+    """
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        return _fake_completed(returncode=128, stdout="", stderr="fatal: unable to access")
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        sha = rocmfp4.fetch_upstream_sha()
+
+    assert sha is None
 
 
 # ----------------------------------------------------------------------
@@ -239,6 +490,85 @@ def test_rocmfp4_stage_run_clears_contrib_on_failure(tmp_path: Path) -> None:
     assert not (contrib / "version.txt").exists()
     assert not (contrib / "llama-rocmfp4-server").exists()
     assert contrib.exists()  # the directory itself remains
+
+
+def test_rocmfp4_stage_failure_restores_tracked_contrib_files(
+    tmp_path: Path,
+) -> None:
+    """Regression: preflight failure must restore tracked files in contrib/rocmfp4.
+
+    The upstream build-and-stage.sh does ``rm -rf "$CONTRIB"/*`` before
+    staging. If the script fails between that rm and the staging writes,
+    ``contrib/rocmfp4/`` is left empty -- and if those files were tracked
+    in git, the next rebase aborts with "You have unstaged changes."
+
+    The orchestrator therefore runs ``git checkout HEAD -- contrib/rocmfp4/``
+    after clearing, so the index matches HEAD and the next rebase can proceed.
+    """
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--initial-branch=main"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "fixture@example.com"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "fixture"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    contrib = fork / "contrib" / "rocmfp4"
+    contrib.mkdir(parents=True)
+    (contrib / "version.txt").write_text("b1293\n", encoding="utf-8")
+    (contrib / "llama-rocmfp4-server").write_text("staged-binary\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "commit", "--quiet", "-m", "initial"],
+        cwd=fork,
+        check=True,
+        capture_output=True,
+    )
+
+    # Simulate the build script's overwrite-then-fail pattern: the file is
+    # already gone from the working tree (because _clear_contrib ran first),
+    # but the index still has the committed version.
+    (contrib / "version.txt").unlink()
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        calls.append(cmd)
+        if cmd[:2] == ["git", "checkout"]:
+            return _fake_completed(returncode=0)
+        return _fake_completed(returncode=1, stderr="build failed")
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        result = rocmfp4.stage(fork)
+
+    assert result.success is False
+    # The restore step ran against contrib/rocmfp4.
+    restore_calls = [
+        c for c in calls if c[:2] == ["git", "checkout"] and "contrib/rocmfp4" in c
+    ]
+    assert restore_calls, f"expected git checkout to restore contrib/rocmfp4, got {calls}"
+    assert restore_calls[0] == [
+        "git",
+        "checkout",
+        "HEAD",
+        "--",
+        "contrib/rocmfp4",
+    ]
 
 
 # ----------------------------------------------------------------------

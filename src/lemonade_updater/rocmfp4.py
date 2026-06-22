@@ -29,6 +29,10 @@ BUILD_AND_STAGE_SCRIPT = Path("scripts/build-llamacpp-rocmfp4/build-and-stage.sh
 # Path to the staged artifacts, relative to the lemonade repo root.
 CONTRIB_ROCMFP4_DIR = Path("contrib/rocmfp4")
 
+# Default rocmfp4 upstream (per docs/build-end-to-end.md step 1).
+DEFAULT_ROCMFP4_REPO = "https://github.com/charlie12345/rocmfp4-llama.git"
+DEFAULT_ROCMFP4_BRANCH = "mtp-rocmfp4-strix"
+
 # Path to the backend_versions.json resource, relative to the lemonade repo root.
 BACKEND_VERSIONS_JSON = Path("src/cpp/resources/backend_versions.json")
 
@@ -49,23 +53,71 @@ class StageResult:
     """The outcome of one :func:`stage` invocation.
 
     Attributes:
-        success: ``True`` if staging + commit succeeded; ``False`` if
-            staging failed (preflight path).
+        success: ``True`` if staging + commit succeeded (or was a
+            no-op because the staged version already matches HEAD);
+            ``False`` if staging failed (preflight path).
         version: The version string read from ``contrib/rocmfp4/version.txt``
             after a successful staging. ``None`` on failure.
         rocmfp4_sha: The upstream ROCmFP4 SHA recorded in the commit
             body. ``None`` on failure.
+        committed: ``True`` if a new bump commit was authored; ``False``
+            if the orchestrator detected "nothing to commit" (the
+            staged ``backend_versions.json`` value already matched
+            HEAD). Always ``False`` on failure. Useful for the
+            orchestrator's log surface to distinguish a fresh bump
+            from a no-op bump.
     """
 
     success: bool
     version: str | None
     rocmfp4_sha: str | None
+    committed: bool = True
 
 
 def _read_version(repo_path: Path) -> str:
     """Read ``contrib/rocmfp4/version.txt`` and return the trimmed contents."""
     version_file = repo_path / CONTRIB_ROCMFP4_DIR / "version.txt"
     return version_file.read_text(encoding="utf-8").strip()
+
+
+def fetch_upstream_sha(
+    repo: str = DEFAULT_ROCMFP4_REPO,
+    branch: str = DEFAULT_ROCMFP4_BRANCH,
+    *,
+    timeout_seconds: int = 30,
+) -> str | None:
+    """Return the HEAD SHA of the rocmfp4 upstream branch, or ``None`` on error.
+
+    Uses ``git ls-remote`` to query the upstream without cloning. The
+    returned SHA is what the orchestrator records as
+    ``rocmfp4_sha_after`` in ``state.db`` so operators can map a given
+    ``lemonade:<git-sha>`` image back to the rocmfp4 commit that
+    produced it. Errors (network, auth, missing repo) return ``None``
+    and emit a log warning -- the orchestrator falls back to
+    ``"(unknown)"`` rather than failing the whole Run.
+    """
+    proc = subprocess.run(  # noqa: S603 -- controlled git call
+        ["git", "ls-remote", repo, f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout_seconds,
+    )
+    if proc.returncode != 0:
+        emit(
+            "rocmfp4_upstream_sha_lookup_failed",
+            level="warning",
+            repo=repo,
+            branch=branch,
+            stderr_tail=(proc.stderr or "")[-256:],
+        )
+        return None
+    # Output format: "<sha>\trefs/heads/<branch>"
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == f"refs/heads/{branch}":
+            return parts[0]
+    return None
 
 
 def _update_backend_versions_json(repo_path: Path, new_version: str) -> None:
@@ -80,17 +132,38 @@ def _update_backend_versions_json(repo_path: Path, new_version: str) -> None:
 
 
 def _clear_contrib(repo_path: Path) -> None:
-    """Remove every file under ``contrib/rocmfp4/`` but keep the directory."""
-    contrib_dir = repo_path / CONTRIB_ROCMFP4_DIR
-    if not contrib_dir.exists():
-        return
-    for child in contrib_dir.iterdir():
-        if child.is_dir():
-            import shutil
+    """Remove every file under ``contrib/rocmfp4/`` and restore tracked state.
 
-            shutil.rmtree(child)
-        else:
-            child.unlink()
+    The upstream ``build-and-stage.sh`` does ``rm -rf "$CONTRIB"/*`` before
+    staging. If the script fails between that rm and the staging writes,
+    ``contrib/rocmfp4/`` is left empty -- and if those files were tracked
+    in git, ``git status`` now reports them all as deleted, which blocks
+    the next rebase with "You have unstaged changes."
+
+    The orchestrator therefore restores tracked files via
+    ``git checkout HEAD -- <path>`` after wiping the directory. Untracked
+    files stay deleted (they were never going to be committed), and the
+    index is left clean so the next rebase can proceed.
+    """
+    contrib_dir = repo_path / CONTRIB_ROCMFP4_DIR
+    if contrib_dir.exists():
+        for child in contrib_dir.iterdir():
+            if child.is_dir():
+                import shutil
+
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    restore = _run(
+        ["git", "checkout", "HEAD", "--", str(CONTRIB_ROCMFP4_DIR)],
+        cwd=repo_path,
+    )
+    if restore.returncode != 0:
+        emit(
+            "preflight_restore_failed",
+            level="warning",
+            stderr_tail=(restore.stderr or "")[-256:],
+        )
 
 
 def _run(cmd: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -165,7 +238,7 @@ def stage(
             stderr_tail=(proc.stderr or "")[-512:],
         )
         _clear_contrib(repo_path)
-        return StageResult(success=False, version=None, rocmfp4_sha=None)
+        return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
     try:
         version = _read_version(repo_path)
@@ -177,9 +250,31 @@ def stage(
             error="contrib/rocmfp4/version.txt missing after staging",
         )
         _clear_contrib(repo_path)
-        return StageResult(success=False, version=None, rocmfp4_sha=None)
+        return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
     _update_backend_versions_json(repo_path, version)
+
+    # The build script's `rm -rf "$CONTRIB"/*` + extract doesn't fully
+    # clean the contrib tree: ROCm runtime libraries generate files
+    # like ``rocm-libs/.hipInfo`` and ``rocm-libs/cmake/`` on first
+    # load, and those are untracked. If left in place, ``git commit``
+    # below exits 1 with "nothing added to commit but untracked files
+    # present", which would falsely trigger the preflight-failure
+    # path. Clean untracked files in contrib/rocmfp4/ before staging
+    # the bump commit.
+    clean_proc = _run(
+        ["git", "clean", "-fd", str(CONTRIB_ROCMFP4_DIR)],
+        cwd=repo_path,
+    )
+    if clean_proc.returncode != 0:
+        emit(
+            "preflight_failed",
+            level="error",
+            stage="rocmfp4_stage",
+            error=f"git clean failed: {clean_proc.stderr.strip() or clean_proc.stdout.strip()}",
+        )
+        _clear_contrib(repo_path)
+        return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
     upstream_sha = rocmfp4_upstream_sha or "(unknown)"
     subject = BUMP_COMMIT_SUBJECT_FMT.format(version=version)
@@ -204,7 +299,7 @@ def stage(
             error=f"git add failed: {add_proc.stderr.strip() or add_proc.stdout.strip()}",
         )
         _clear_contrib(repo_path)
-        return StageResult(success=False, version=None, rocmfp4_sha=None)
+        return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
     commit_proc = _run(
         [
@@ -222,6 +317,24 @@ def stage(
         cwd=repo_path,
     )
     if commit_proc.returncode != 0:
+        # Treat "nothing to commit, working tree clean" OR "nothing
+        # added to commit but untracked files present" as a successful
+        # no-op -- happens when the staged ``backend_versions.json``
+        # value already matches HEAD (the rocmfp4 upstream tip
+        # produced the same version string the fork already had). The
+        # ``git clean`` step above should make the second message
+        # unreachable in practice, but we cover both for safety.
+        combined = (commit_proc.stdout or "") + (commit_proc.stderr or "")
+        if (
+            "nothing to commit" in combined
+            or "nothing added to commit" in combined
+        ):
+            return StageResult(
+                success=True,
+                version=version,
+                rocmfp4_sha=upstream_sha,
+                committed=False,
+            )
         emit(
             "preflight_failed",
             level="error",
@@ -229,7 +342,7 @@ def stage(
             error=f"git commit failed: {commit_proc.stderr.strip() or commit_proc.stdout.strip()}",
         )
         _clear_contrib(repo_path)
-        return StageResult(success=False, version=None, rocmfp4_sha=None)
+        return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
     emit(
         "rocmfp4_bumped",
@@ -246,7 +359,10 @@ __all__ = [
     "BUMP_COMMIT_SUBJECT_FMT",
     "BUILD_AND_STAGE_SCRIPT",
     "CONTRIB_ROCMFP4_DIR",
+    "DEFAULT_ROCMFP4_BRANCH",
+    "DEFAULT_ROCMFP4_REPO",
     "ROCMFP4_VERSION_KEY",
     "StageResult",
+    "fetch_upstream_sha",
     "stage",
 ]

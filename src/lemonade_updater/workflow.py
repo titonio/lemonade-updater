@@ -1196,8 +1196,11 @@ def _run_workflow_body(
     # preserved so the next Run can retry without redoing conflict
     # resolution).
     rocmfp4_sha_before = state.get_last_successful_rocmfp4_sha(db_path)
+    rocmfp4_upstream_sha = rocmfp4.fetch_upstream_sha()
     rocmfp4_result = rocmfp4.stage(
-        config.lemonade_repo_path, enabled=config.rocmfp4.enabled
+        config.lemonade_repo_path,
+        rocmfp4_upstream_sha=rocmfp4_upstream_sha,
+        enabled=config.rocmfp4.enabled,
     )
     if not rocmfp4_result.success:
         notes = "; ".join(
