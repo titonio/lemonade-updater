@@ -2,7 +2,8 @@
 date: 2026-06-21
 sequence: 018
 slug: rocmfp4-staging-step-and-auto-bump
-status: proposed
+status: implemented
+implemented_by_commit: f087d48b546fa12216c5761c80f3f4c42cdb0a65
 parent: 2026-06-21-014-rocmfp4-auto-bump
 ---
 
