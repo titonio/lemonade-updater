@@ -65,6 +65,7 @@ class LLMConfig(BaseModel):
 
     model: str = DEFAULT_LLM_MODEL
     api_key: str | None = None
+    api_base: str | None = None
 
 
 class SmokeConfig(BaseModel):
@@ -232,6 +233,7 @@ def load_config(path: Path) -> Config:
     # deployments see no change unless the operator opts in.
     llm_model = DEFAULT_LLM_MODEL
     llm_api_key: str | None = None
+    llm_api_base: str | None = None
     if parser.has_section("llm"):
         if parser.has_option("llm", "model"):
             raw = parser.get("llm", "model").strip()
@@ -241,6 +243,10 @@ def load_config(path: Path) -> Config:
             raw = parser.get("llm", "api_key").strip()
             if raw:
                 llm_api_key = raw
+        if parser.has_option("llm", "api_base"):
+            raw = parser.get("llm", "api_base").strip()
+            if raw:
+                llm_api_base = raw
 
     return Config(
         lemonade_repo_path=repo_path,
@@ -248,7 +254,7 @@ def load_config(path: Path) -> Config:
         compose_file=compose_file,
         smoke_base_url=smoke_base_url,
         mode=mode,
-        llm=LLMConfig(model=llm_model, api_key=llm_api_key),
+        llm=LLMConfig(model=llm_model, api_key=llm_api_key, api_base=llm_api_base),
         smoke=SmokeConfig(rocmfp4_recipe=rocmfp4_recipe),
         rocmfp4=RocmFP4Config(enabled=rocmfp4_enabled),
     )

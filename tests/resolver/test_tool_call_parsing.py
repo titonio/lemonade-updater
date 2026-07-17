@@ -145,3 +145,78 @@ def test_parse_response_raises_on_malformed_arguments_json() -> None:
     )
     with pytest.raises(MalformedLlmResponse):
         parse_response(response)
+
+
+# ---------------------------------------------------------------------------
+# dispatch_tool_call: recoverable error handling
+# ---------------------------------------------------------------------------
+
+
+class _RaisingRunner:
+    """Minimal ToolRunner stub whose ``read_file`` always raises OSError.
+
+    Used to verify the dispatcher's belt-and-braces OSError guard: a
+    runner that raises (e.g. ``IsADirectoryError`` from an unanticipated
+    path type) must surface as a tool-result error string, NOT escape
+    out of ``dispatch_tool_call`` and crash the resolution attempt.
+    """
+
+    def read_file(self, args: Any) -> str:
+        raise IsADirectoryError(21, "Is a directory", args.path)
+
+    def list_dir(self, args: Any) -> list[str]:
+        raise NotImplementedError
+
+    def grep(self, args: Any) -> list[Any]:
+        raise NotImplementedError
+
+    def git_log(self, args: Any) -> list[Any]:
+        raise NotImplementedError
+
+    def git_diff(self, args: Any) -> str:
+        raise NotImplementedError
+
+    def git_blame(self, args: Any) -> list[Any]:
+        raise NotImplementedError
+
+
+def test_dispatch_tool_call_converts_oserror_to_error_string() -> None:
+    """An OSError from a runner method becomes a tool-result error string.
+
+    Regression for the IsADirectoryError crash: previously, a runner
+    raising OSError escaped past ``dispatch_tool_call`` and out of
+    ``_resolve_conflicts``, leaving the rebase mid-flight with no
+    rollback. Now it surfaces as ``{"name": ..., "result": "error: ..."}``
+    so the LLM can react on its next turn.
+    """
+    from lemonade_updater.resolver.client import ParsedToolCall, dispatch_tool_call
+
+    call = ParsedToolCall(
+        id="call_err",
+        name="read_file",
+        arguments={"path": "/some/directory"},
+    )
+    result = dispatch_tool_call(call, _RaisingRunner())  # type: ignore[arg-type]
+
+    assert result["name"] == "read_file"
+    assert isinstance(result["result"], str)
+    assert result["result"].startswith("error:")
+    assert "Is a directory" in result["result"]
+
+
+def test_dispatch_tool_call_propagates_tool_not_allowed() -> None:
+    """A disallowed tool name still raises ToolNotAllowed (no regression).
+
+    The OSError guard must not swallow :class:`ToolNotAllowed`, which is
+    the dispatcher's signal that the closed registry was bypassed and
+    the orchestrator should abort the rebase.
+    """
+    from lemonade_updater.resolver.client import ParsedToolCall, ToolNotAllowed, dispatch_tool_call
+
+    call = ParsedToolCall(
+        id="call_bad",
+        name="run_command",
+        arguments={"cmd": "rm -rf /"},
+    )
+    with pytest.raises(ToolNotAllowed):
+        dispatch_tool_call(call, _RaisingRunner())  # type: ignore[arg-type]

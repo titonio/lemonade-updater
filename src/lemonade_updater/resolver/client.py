@@ -287,20 +287,31 @@ def dispatch_tool_call(
     model_cls = _assert_tool_name_allowed(call.name)
     validated_args = model_cls.model_validate(call.arguments)
 
-    if call.name == "read_file":
-        result: Any = runner.read_file(validated_args)  # type: ignore[arg-type]
-    elif call.name == "list_dir":
-        result = runner.list_dir(validated_args)  # type: ignore[arg-type]
-    elif call.name == "grep":
-        result = runner.grep(validated_args)  # type: ignore[arg-type]
-    elif call.name == "git_log":
-        result = runner.git_log(validated_args)  # type: ignore[arg-type]
-    elif call.name == "git_diff":
-        result = runner.git_diff(validated_args)  # type: ignore[arg-type]
-    elif call.name == "git_blame":
-        result = runner.git_blame(validated_args)  # type: ignore[arg-type]
-    else:  # pragma: no cover -- unreachable thanks to _assert_tool_name_allowed
-        raise ToolNotAllowed(call.name)
+    # Belt-and-braces: a runner method that raises OSError (e.g. an
+    # unanticipated path type, a permission error, a broken symlink)
+    # must NOT crash the resolution attempt. Convert the error into a
+    # tool-result string so the LLM can react on its next turn and
+    # either retry with a corrected path or hand back pure-text
+    # resolution. Runners should also return error strings for known
+    # bad inputs (e.g. ``read_file`` on a directory); this guard is
+    # the safety net for inputs no runner anticipates.
+    try:
+        if call.name == "read_file":
+            result: Any = runner.read_file(validated_args)  # type: ignore[arg-type]
+        elif call.name == "list_dir":
+            result = runner.list_dir(validated_args)  # type: ignore[arg-type]
+        elif call.name == "grep":
+            result = runner.grep(validated_args)  # type: ignore[arg-type]
+        elif call.name == "git_log":
+            result = runner.git_log(validated_args)  # type: ignore[arg-type]
+        elif call.name == "git_diff":
+            result = runner.git_diff(validated_args)  # type: ignore[arg-type]
+        elif call.name == "git_blame":
+            result = runner.git_blame(validated_args)  # type: ignore[arg-type]
+        else:  # pragma: no cover -- unreachable thanks to _assert_tool_name_allowed
+            raise ToolNotAllowed(call.name)
+    except OSError as exc:
+        return {"name": call.name, "result": f"error: {exc}"}
 
     # Pydantic models serialize cleanly; plain strings/dicts already do.
     if hasattr(result, "model_dump"):

@@ -29,6 +29,7 @@ only the six read-only tools defined in :mod:`lemonade_updater.resolver.tools`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,9 @@ class ResolutionConfig(BaseModel):
             as ``api_key=...``. When ``None`` litellm falls back to
             its own env-var lookups (``OPENAI_API_KEY``,
             ``MINIMAX_API_KEY``, etc.).
+        llm_api_base: Optional base URL passed to ``litellm.completion``
+            as ``api_base=...``. When ``None`` litellm uses the provider
+            default.
         tool_call_budget: Max tool calls per conflict attempt.
             Defaults to 15 per CONTEXT.md.
         max_attempts: Max attempts (1 initial + retries) on Gate A
@@ -72,6 +76,10 @@ class ResolutionConfig(BaseModel):
     llm_api_key: str | None = Field(
         default=None,
         description="API key for litellm.completion; None lets litellm use env vars.",
+    )
+    llm_api_base: str | None = Field(
+        default=None,
+        description="Base URL for litellm.completion; None uses the provider default.",
     )
     tool_call_budget: int = Field(
         default=15,
@@ -98,6 +106,31 @@ def _build_tool_payloads() -> list[dict[str, Any]]:
             }
         )
     return payloads
+
+
+_FENCE_RE = re.compile(r"^```(?:\w*)\s*\n?(.*?)\n?```$", re.DOTALL)
+_TRAILING_FENCE_RE = re.compile(r"\n?```\s*$")
+_DELIMITER_RE = re.compile(r"^=*\s*FILE_START\s*=*\s*\n", re.MULTILINE)
+
+
+def _strip_markdown_fences(content: str) -> str:
+    """Remove LLM preamble/code fences from resolved content.
+
+    Handles four patterns that LLMs tend to produce:
+    1. Full markdown fences: `` ```json\\n...\\n``` ``
+    2. ``===FILE_START===`` delimiter: strips everything before it
+    3. Trailing-only fence: strips closing `` ``` `` at end of content
+    4. Pass-through: returns content unchanged if no patterns match
+    """
+    stripped = content.strip()
+    m = _FENCE_RE.match(stripped)
+    if m:
+        return m.group(1).strip() + "\n"
+    m = _DELIMITER_RE.search(content)
+    if m:
+        cleaned = content[m.end():]
+        return _TRAILING_FENCE_RE.sub("", cleaned).strip() + "\n"
+    return _TRAILING_FENCE_RE.sub("", content).strip() + "\n"
 
 
 def _run_single_attempt(
@@ -132,6 +165,8 @@ def _run_single_attempt(
         }
         if config.llm_api_key:
             completion_kwargs["api_key"] = config.llm_api_key
+        if config.llm_api_base:
+            completion_kwargs["api_base"] = config.llm_api_base
 
         response = litellm.completion(  # type: ignore[reportUnknownMemberType]
             **completion_kwargs,
@@ -140,7 +175,7 @@ def _run_single_attempt(
 
         if not state.tool_calls:
             # Pure-text response -- this is the resolved file contents.
-            return state.content or "", local_calls
+            return _strip_markdown_fences(state.content or ""), local_calls
 
         # Dispatch every tool call in this response, append the results,
         # and loop. Each call counts against the budget.
@@ -151,11 +186,22 @@ def _run_single_attempt(
                 result = dispatch_tool_call(call, tool_runner)
             except ToolNotAllowed as exc:
                 # The LLM emitted a name that bypassed the closed registry
-                # (e.g. an old model that still knows ``run_command``).
-                # Convert to LlmError so the orchestrator aborts.
-                raise LlmError(
-                    f"LLM invoked disallowed tool {exc.name!r}: ADR-0001 forbids it"
-                ) from exc
+                # (e.g. an opencode-trained model that knows ``bash``).
+                # Feed the rejection back so the LLM can self-correct.
+                local_messages.append(
+                    _tool_result_message(
+                        call.id,
+                        call.name,
+                        {
+                            "error": (
+                                f"Tool {exc.name!r} is not available. "
+                                f"Only the read-only tools provided in the "
+                                f"function list are allowed. Use them instead "
+                                f"(e.g. read_file, grep, git_log, etc.)."
+                            )
+                        },
+                    )
+                )
             local_messages.append(_tool_result_message(call.id, call.name, result))
 
         # Loop continues -- the budget check at the top is the gate.
