@@ -46,7 +46,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lemonade_updater import backup, deploy, git_ops, images, log, rocmfp4, smoke, state
+from lemonade_updater import backup, deploy, git_ops, images, log, progress, rocmfp4, smoke, state
 from lemonade_updater.build import BuildResult, binary_sanity, docker_build, host_build
 from lemonade_updater.config import Config
 from lemonade_updater.errors import (
@@ -478,7 +478,10 @@ def _strip_markdown_fences(content: str) -> str:
     if m:
         cleaned = content[m.end():]
         return _TRAILING_FENCE_RE.sub("", cleaned).strip() + "\n"
-    return _TRAILING_FENCE_RE.sub("", content).strip() + "\n"
+    cleaned = _TRAILING_FENCE_RE.sub("", content)
+    if cleaned != content:
+        return cleaned.strip() + "\n"
+    return content
 
 
 def _stage_and_continue(repo_path: Path, resolved_path: Path, resolved_content: str) -> None:
@@ -659,6 +662,7 @@ def _resolve_conflicts(
     llm_calls = 0
     rebase_commits = 0
     for conflicted_path in conflicted_paths:
+        progress.substep(str(conflicted_path.relative_to(repo_path)))
         log.emit(
             "resolve_conflict",
             path=str(conflicted_path),
@@ -1149,8 +1153,10 @@ def _run_workflow_body(
         return o
 
     # 1. fetch upstream
+    progress.step("Fetching upstream")
     upstream_sha = git_ops.fetch_upstream(config.lemonade_repo_path)
     log.emit("fetch_upstream", upstream_sha=upstream_sha)
+    progress.ok(upstream_sha[:7])
 
     # Short-circuit if upstream hasn't moved.
     last_successful = state.get_last_successful_upstream_sha(db_path)
@@ -1162,6 +1168,7 @@ def _run_workflow_body(
             upstream_sha=upstream_sha,
             last_successful_sha=last_successful,
         )
+        progress.substep("Upstream unchanged", "nothing to do")
         return _finalize(
             RunOutcome(
                 exit_code=0,
@@ -1174,14 +1181,17 @@ def _run_workflow_body(
         )
 
     # 2. capture backup
+    progress.step("Creating backup")
     backup_ref = backup.capture_backup(config.lemonade_repo_path)
     log.emit(
         "capture_backup",
         repo=str(config.lemonade_repo_path),
         ref=backup_ref.ref_name,
     )
+    progress.ok()
 
     # 3. start rebase
+    progress.step("Rebasing", f"onto {upstream_sha[:7]}")
     outcome = git_ops.start_rebase(config.lemonade_repo_path, upstream_sha)
     log.emit(
         "start_rebase",
@@ -1192,6 +1202,7 @@ def _run_workflow_body(
     # 4. drive conflicts
     if outcome == git_ops.RebaseOutcome.CONFLICT:
         conflicted = git_ops.conflicted_files(config.lemonade_repo_path)
+        progress.update(f"{len(conflicted)} conflict(s)")
         # If there are still conflicts after a re-try, loop.
         while conflicted:
             # Guard against ANY uncaught exception from the resolver
@@ -1287,13 +1298,14 @@ def _run_workflow_body(
                     notes=notes,
                 )
             )
+        progress.ok(f"{rebase_commits} commit(s), {conflicts_total} resolved")
     elif outcome in (
         git_ops.RebaseOutcome.UP_TO_DATE,
         git_ops.RebaseOutcome.FAST_FORWARD,
         git_ops.RebaseOutcome.CLEAN,
     ):
         # No conflicts to resolve; carry on to Gate A.
-        pass
+        progress.ok(f"{rebase_commits} commit(s)")
     else:  # pragma: no cover -- enum is exhaustive
         raise GitError(f"unknown RebaseOutcome: {outcome!r}")
 
@@ -1332,6 +1344,7 @@ def _run_workflow_body(
     # resolution).
     rocmfp4_sha_before = state.get_last_successful_rocmfp4_sha(db_path)
     rocmfp4_upstream_sha = rocmfp4.fetch_upstream_sha()
+    progress.step("ROCmFP4 staging")
     rocmfp4_result = rocmfp4.stage(
         config.lemonade_repo_path,
         rocmfp4_upstream_sha=rocmfp4_upstream_sha,
@@ -1369,12 +1382,15 @@ def _run_workflow_body(
                 notes=notes,
             )
         )
+    progress.ok(rocmfp4_result.version or "up to date" if rocmfp4_result.success else "")
 
+    progress.step("Build check (host)")
     build_result = _run_gate_a_with_retries(
         repo_path=config.lemonade_repo_path,
         conflict_repair_callback=repair,
     )
     if build_result.exit_code != 0:
+        progress.fail(f"exit {build_result.exit_code}")
         git_ops.abort_rebase(config.lemonade_repo_path)
         notes = "; ".join(
             [
@@ -1411,16 +1427,10 @@ def _run_workflow_body(
     if build_result.notes:
         notes_acc.append(build_result.notes)
 
+    progress.ok()
+
     # 6. Gate B: docker build + binary sanity + tag + prune.
-    #
-    # Per CONTEXT.md and the slice-009 spec, after Gate A passes we
-    # run the docker build, sanity-check the embedded `lemond` binary,
-    # retag the new image as `lemonade:current`, and prune old tags.
-    # The mapping from the git SHA (used in the docker tag) to the
-    # content-addressable docker image SHA (recorded in state.db) is
-    # captured via ``images.current_image_sha()``.
-    # Per the slice-009 constraints, we do NOT deploy (compose-up +
-    # smoke tests) -- that is slice 010.
+    progress.step("Building Docker image", "this may take several minutes")
     gate_b_result = docker_build(config.lemonade_repo_path)
     log.emit(
         "docker_build",
@@ -1430,6 +1440,7 @@ def _run_workflow_body(
         stderr_tail_lines=len(gate_b_result.last_stderr_lines),
     )
     if gate_b_result.exit_code != 0:
+        progress.fail(f"exit {gate_b_result.exit_code}")
         notes = "; ".join(
             [
                 f"gate B (docker build) failed: exit={gate_b_result.exit_code}",
@@ -1510,6 +1521,10 @@ def _run_workflow_body(
     # Capture the underlying docker image SHA for state.db.
     image_sha_after = images.current_image_sha()
 
+    progress.ok(f"{gate_b_result.duration_seconds:.0f}s")
+    progress.newline()
+    progress.result("Image", head_sha[:12])
+
     # 6b. Gate C (slice 010): compose-up + smoke tests + auto-revert.
     #
     # Per CONTEXT.md and ADR-0003, we never deploy a degraded image:
@@ -1520,6 +1535,8 @@ def _run_workflow_body(
     # itself fails, retry once with a 30s sleep and then exit 2.
     compose_file = config.compose_file
     smoke_yaml = compose_file.parent / "smoke-tests.yaml"
+
+    progress.step("Deploy & smoke test")
     if not smoke_yaml.exists():
         # No smoke-tests.yaml: emit a structured skip and proceed as
         # Gate C passed. This keeps slice-008/009 fixtures (which
@@ -1530,6 +1547,7 @@ def _run_workflow_body(
             reason="smoke-tests.yaml not found",
             path=str(smoke_yaml),
         )
+        progress.substep("Smoke tests", "skipped (no smoke-tests.yaml)")
     else:
         smoke_tests = smoke.load_tests(smoke_yaml)
         log.emit(
@@ -1730,6 +1748,7 @@ def _run_workflow_body(
                 )
 
     # 7. record run + emit executed
+    progress.ok()
     notes = "; ".join(notes_acc) or None
     _record_outcome(
         db_path,

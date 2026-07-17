@@ -130,7 +130,11 @@ def _strip_markdown_fences(content: str) -> str:
     if m:
         cleaned = content[m.end():]
         return _TRAILING_FENCE_RE.sub("", cleaned).strip() + "\n"
-    return _TRAILING_FENCE_RE.sub("", content).strip() + "\n"
+    # Only strip trailing fence if one exists; preserve original otherwise
+    cleaned = _TRAILING_FENCE_RE.sub("", content)
+    if cleaned != content:
+        return cleaned.strip() + "\n"
+    return content
 
 
 def _run_single_attempt(

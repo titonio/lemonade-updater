@@ -44,7 +44,7 @@ from typing import Any
 
 import click
 
-from lemonade_updater import __version__, git_ops, log, state
+from lemonade_updater import __version__, git_ops, log, progress, state
 from lemonade_updater.config import Config, ConfigError, load_config
 from lemonade_updater.errors import LemonadeError
 from lemonade_updater.workflow import run_workflow
@@ -316,15 +316,26 @@ def run(ctx: click.Context) -> None:
     """Run the full agent workflow (slice 008: fetch + rebase + Gate A + record)."""
     config = _load_config_or_die(ctx)
     db_path = _resolve_db_path(ctx)
-    # Slice 012: write a per-run log file under the configured
-    # ``log.dir`` so the ``log`` subcommand can grep it later.
     log_dir = _resolve_log_dir(ctx)
     run_log_path = log_dir / f"run-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.log"
     try:
-        exit_code = _do_run(config, db_path, dry=False, verbose=False, run_log_path=run_log_path)
+        with progress.enter():
+            exit_code = _do_run(
+                config, db_path, dry=False, verbose=False, run_log_path=run_log_path
+            )
+            if exit_code == 0:
+                progress.newline()
+                print(f"  Run log: {run_log_path}")
+            else:
+                progress.newline()
+                print(f"  Failed. Run log: {run_log_path}")
     except LemonadeError as exc:
         log.emit("run_failed", level="error", error=str(exc))
         raise click.exceptions.Exit(1) from exc
+    except KeyboardInterrupt:
+        progress.fail("interrupted")
+        progress.newline()
+        raise click.exceptions.Exit(1) from None
     if exit_code != 0:
         raise click.exceptions.Exit(exit_code)
 
