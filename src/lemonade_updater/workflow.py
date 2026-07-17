@@ -1088,7 +1088,8 @@ def run_workflow(
     # exception; the buffered events are still flushed (so a
     # partial log is preserved on crash).
     with _RunLogCapture(run_log_path=run_log_path) as cap:
-        outcome = _run_workflow_body(
+        with progress.enter():
+            outcome = _run_workflow_body(
             config=config,
             db_path=db_path,
             started_at_dt=started_at_dt,

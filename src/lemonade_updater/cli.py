@@ -319,16 +319,15 @@ def run(ctx: click.Context) -> None:
     log_dir = _resolve_log_dir(ctx)
     run_log_path = log_dir / f"run-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.log"
     try:
-        with progress.enter():
-            exit_code = _do_run(
-                config, db_path, dry=False, verbose=False, run_log_path=run_log_path
-            )
-            if exit_code == 0:
-                progress.newline()
-                print(f"  Run log: {run_log_path}")
-            else:
-                progress.newline()
-                print(f"  Failed. Run log: {run_log_path}")
+        exit_code = _do_run(
+            config, db_path, dry=False, verbose=False, run_log_path=run_log_path
+        )
+        if exit_code == 0:
+            progress.newline()
+            print(f"  Run log: {run_log_path}")
+        else:
+            progress.newline()
+            print(f"  Failed. Run log: {run_log_path}")
     except LemonadeError as exc:
         log.emit("run_failed", level="error", error=str(exc))
         raise click.exceptions.Exit(1) from exc
