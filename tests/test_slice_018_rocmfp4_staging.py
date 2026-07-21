@@ -742,6 +742,8 @@ def test_run_workflow_invokes_rocmfp4_stage_between_resolve_and_gate_a(
             return _fake_completed(returncode=0, stdout="lemonade:prev0000", stderr="")
         if cmd[:1] == ["docker"] and cmd[1] == "rmi":
             return _fake_completed(returncode=0)
+        if cmd[:1] == ["docker"] and cmd[1] == "compose":
+            return _fake_completed(returncode=0)
         if cmd[:1] == ["git"] and cmd[1] == "rebase":
             call_order.append("rebase")
             return _fake_completed(returncode=0, stdout="", stderr="")
