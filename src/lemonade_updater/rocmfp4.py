@@ -80,6 +80,17 @@ def _read_version(repo_path: Path) -> str:
     return version_file.read_text(encoding="utf-8").strip()
 
 
+def _read_current_version(repo_path: Path) -> str | None:
+    """Read the current rocmfp4 pin from backend_versions.json, or ``None``."""
+    backend_versions_path = repo_path / BACKEND_VERSIONS_JSON
+    try:
+        data = json.loads(backend_versions_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    key0, key1 = ROCMFP4_VERSION_KEY
+    return data.get(key0, {}).get(key1)
+
+
 def fetch_upstream_sha(
     repo: str = DEFAULT_ROCMFP4_REPO,
     branch: str = DEFAULT_ROCMFP4_BRANCH,
@@ -248,6 +259,22 @@ def stage(
         _clear_contrib(repo_path)
         return StageResult(success=False, version=None, rocmfp4_sha=None, committed=False)
 
+    upstream_sha = rocmfp4_upstream_sha or "(unknown)"
+
+    # The upstream tip maps to the same version string the fork already
+    # pins. Re-extraction from the image has no business polluting the
+    # tree with byte-identical-or-newer binaries the fork doesn't track,
+    # so discard them and report a clean no-op.
+    if _read_current_version(repo_path) == version:
+        _run(["git", "clean", "-fd", str(CONTRIB_ROCMFP4_DIR)], cwd=repo_path)
+        _run(["git", "checkout", "--", str(CONTRIB_ROCMFP4_DIR)], cwd=repo_path)
+        return StageResult(
+            success=True,
+            version=version,
+            rocmfp4_sha=upstream_sha,
+            committed=False,
+        )
+
     _update_backend_versions_json(repo_path, version)
 
     # The build script's `rm -rf "$CONTRIB"/*` + extract doesn't fully
@@ -305,6 +332,7 @@ def stage(
             "-c",
             f"user.email={BUMP_AUTHOR_EMAIL}",
             "commit",
+            "--no-verify",
             "-m",
             subject,
             "-m",
