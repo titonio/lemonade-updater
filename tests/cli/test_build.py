@@ -241,7 +241,7 @@ def test_docker_build_runs(tmp_path: Path) -> None:
     try:
         result = build.docker_build(fork)
         assert result.exit_code == 0, (
-            f"docker_build exit={result.exit_code}: " f"stderr_tail={result.last_stderr_lines}"
+            f"docker_build exit={result.exit_code}: stderr_tail={result.last_stderr_lines}"
         )
         # Confirm the image exists.
         check = subprocess.run(  # noqa: S603 -- test cleanup verify

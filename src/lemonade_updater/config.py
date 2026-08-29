@@ -66,6 +66,7 @@ class LLMConfig(BaseModel):
     model: str = DEFAULT_LLM_MODEL
     api_key: str | None = None
     api_base: str | None = None
+    timeout: int = 600
 
 
 class SmokeConfig(BaseModel):
@@ -93,6 +94,22 @@ class RocmFP4Config(BaseModel):
     fork. This is opt-in: set ``[rocmfp4] enabled = true`` in
     config.ini to enable the step. The default is ``False`` so
     existing deployments see no change.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = False
+
+
+class StrixHaloConfig(BaseModel):
+    """StrixHalo image-refresh settings.
+
+    Post-Gate-C best-effort step that fires ``POST /v1/install`` for
+    the ``llamacpp-strixhalo`` backend so its runtime image tracks the
+    ``Nathanw1014/strix-halo-llamacpp`` fork tip (the server-side
+    ``build-sha.txt`` gate makes it a no-op when unchanged). Opt-in:
+    set ``[strixhalo] enabled = true`` in config.ini. Default ``False``
+    so existing deployments see no change.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -133,6 +150,7 @@ class Config(BaseModel):
     llm: LLMConfig = LLMConfig()
     smoke: SmokeConfig = SmokeConfig()
     rocmfp4: RocmFP4Config = RocmFP4Config()
+    strixhalo: StrixHaloConfig = StrixHaloConfig()
 
 
 def _resolve_compose_path(repo_path: Path, raw: str) -> Path:
@@ -219,6 +237,13 @@ def load_config(path: Path) -> Config:
         if raw in ("true", "1", "yes", "on"):
             rocmfp4_enabled = True
 
+    # StrixHalo image-refresh step. Absent or empty/false -> False.
+    strixhalo_enabled = False
+    if parser.has_section("strixhalo") and parser.has_option("strixhalo", "enabled"):
+        raw = parser.get("strixhalo", "enabled").strip().lower()
+        if raw in ("true", "1", "yes", "on"):
+            strixhalo_enabled = True
+
     # Slice 012: profile mode (fixture/production). Default fixture for
     # safety. Invalid values are caught by pydantic on the next line
     # and surface as a ``ValidationError`` (which the CLI converts to
@@ -234,6 +259,7 @@ def load_config(path: Path) -> Config:
     llm_model = DEFAULT_LLM_MODEL
     llm_api_key: str | None = None
     llm_api_base: str | None = None
+    llm_timeout = 600
     if parser.has_section("llm"):
         if parser.has_option("llm", "model"):
             raw = parser.get("llm", "model").strip()
@@ -247,6 +273,8 @@ def load_config(path: Path) -> Config:
             raw = parser.get("llm", "api_base").strip()
             if raw:
                 llm_api_base = raw
+        if parser.has_option("llm", "timeout"):
+            llm_timeout = parser.getint("llm", "timeout")
 
     return Config(
         lemonade_repo_path=repo_path,
@@ -254,7 +282,13 @@ def load_config(path: Path) -> Config:
         compose_file=compose_file,
         smoke_base_url=smoke_base_url,
         mode=mode,
-        llm=LLMConfig(model=llm_model, api_key=llm_api_key, api_base=llm_api_base),
+        llm=LLMConfig(
+            model=llm_model,
+            api_key=llm_api_key,
+            api_base=llm_api_base,
+            timeout=llm_timeout,
+        ),
         smoke=SmokeConfig(rocmfp4_recipe=rocmfp4_recipe),
         rocmfp4=RocmFP4Config(enabled=rocmfp4_enabled),
+        strixhalo=StrixHaloConfig(enabled=strixhalo_enabled),
     )

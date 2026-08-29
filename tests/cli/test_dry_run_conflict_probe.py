@@ -154,16 +154,16 @@ def test_dry_run_reports_would_conflict(tmp_path: Path) -> None:
     # The dry-run event must carry would_rebase and would_conflict fields.
     payload = dry_events[0]
     assert payload.get("would_rebase") is True, (
-        f"dry-run should report would_rebase=true when upstream moved; " f"payload={payload}"
+        f"dry-run should report would_rebase=true when upstream moved; payload={payload}"
     )
     assert payload.get("would_conflict") is True, (
-        f"dry-run should report would_conflict=true for planted conflict; " f"payload={payload}"
+        f"dry-run should report would_conflict=true for planted conflict; payload={payload}"
     )
 
     # State was not modified by the probe.
     head_after_probe = _run_git(fork, "rev-parse", "HEAD").stdout.strip()
     assert head_after_probe == head_before_probe, (
-        f"dry-run left fork HEAD changed: before={head_before_probe} " f"after={head_after_probe}"
+        f"dry-run left fork HEAD changed: before={head_before_probe} after={head_after_probe}"
     )
 
     # No state.db row was written.

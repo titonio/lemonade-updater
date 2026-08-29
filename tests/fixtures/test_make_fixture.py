@@ -237,9 +237,9 @@ def test_planted_commits_carry_archetype_tags(tmp_path: Path) -> None:
 
     # At least 3 distinct archetypes are planted.
     found_tags = {tag for tag in _ARCHETYPE_TAGS if any(f"fixture: {tag}" in s for s in subjects)}
-    assert (
-        len(found_tags) >= 3
-    ), f"expected >=3 distinct archetype tags, found {found_tags!r}; subjects: {subjects}"
+    assert len(found_tags) >= 3, (
+        f"expected >=3 distinct archetype tags, found {found_tags!r}; subjects: {subjects}"
+    )
 
 
 # ---------------------------------------------------------------------------

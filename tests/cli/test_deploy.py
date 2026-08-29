@@ -107,7 +107,7 @@ def test_compose_up_retries_after_container_name_conflict(tmp_path: Path) -> Non
             return _fake_completed(
                 returncode=1,
                 stderr=(
-                    'Error response from daemon: Conflict. The container name'
+                    "Error response from daemon: Conflict. The container name"
                     ' "/lemonade-server" is already in use by container'
                     ' "9699847a65b5...".'
                 ),
@@ -132,9 +132,7 @@ def test_compose_up_raises_if_retry_also_fails(tmp_path: Path) -> None:
 
     _call_idx = [0]
 
-    def _fail_twice(
-        cmd: list[str], *args: Any, **kwargs: Any
-    ) -> subprocess.CompletedProcess[str]:
+    def _fail_twice(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         idx = _call_idx[0]
         _call_idx[0] += 1
         if idx == 0:

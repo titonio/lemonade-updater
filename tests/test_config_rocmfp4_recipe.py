@@ -33,10 +33,7 @@ def test_load_config_without_smoke_section_leaves_recipe_none(tmp_path: Path) ->
     """An INI with no ``[smoke]`` section leaves ``rocmfp4_recipe`` None."""
     cfg = _write(
         tmp_path,
-        "[lemonade.repo]\n"
-        "path = /tmp/lemonade\n"
-        "[lemonade.rebase]\n"
-        "branch = lemonade-fork\n",
+        "[lemonade.repo]\npath = /tmp/lemonade\n[lemonade.rebase]\nbranch = lemonade-fork\n",
     )
     config = load_config(cfg)
     assert config.smoke.rocmfp4_recipe is None

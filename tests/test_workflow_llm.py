@@ -156,9 +156,9 @@ def test_workflow_passes_configured_llm_model_to_litellm(tmp_path: Path) -> None
     # LLM was called at least once with our non-default model string.
     assert captured, "litellm.completion was never invoked"
     model_args = {c.get("model") for c in captured}
-    assert (
-        "anthropic/claude-3-5-sonnet" in model_args
-    ), f"configured model did not reach litellm.completion; got {model_args}"
+    assert "anthropic/claude-3-5-sonnet" in model_args, (
+        f"configured model did not reach litellm.completion; got {model_args}"
+    )
     # The configured value is the ONLY model seen (no fallback leakage).
     assert "gpt-4o-mini" not in model_args
     # Orchestrator recorded a row regardless of gate pass/fail.

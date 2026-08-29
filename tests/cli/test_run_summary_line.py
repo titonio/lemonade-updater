@@ -194,9 +194,9 @@ def test_run_summary_line_appears_before_any_json_event(tmp_path: Path) -> None:
 
     lines = [line for line in result.output.splitlines() if line.strip()]
     # The first line is the summary (NOT a JSON object).
-    assert not lines[0].startswith(
-        "{"
-    ), f"first non-empty line is a JSON event: {lines[0]!r}\nfull output:\n{result.output}"
+    assert not lines[0].startswith("{"), (
+        f"first non-empty line is a JSON event: {lines[0]!r}\nfull output:\n{result.output}"
+    )
     # The second line (or later) is a JSON event.
     json_lines = [line for line in lines[1:] if line.startswith("{")]
     assert json_lines, f"no JSON events found after the summary line; full output:\n{result.output}"

@@ -103,9 +103,7 @@ def _format_runs_table(runs: list[dict[str, Any]]) -> str:
     rows: list[tuple[str, ...]] = [headers]
     for run in runs:
         image_sha = run.get("image_sha_after") or run.get("image_sha_before") or "-"
-        rocmfp4_sha = (
-            run.get("rocmfp4_sha_after") or run.get("rocmfp4_sha_before") or "-"
-        )
+        rocmfp4_sha = run.get("rocmfp4_sha_after") or run.get("rocmfp4_sha_before") or "-"
         rows.append(
             (
                 str(run.get("id", "-")),
@@ -319,9 +317,7 @@ def run(ctx: click.Context) -> None:
     log_dir = _resolve_log_dir(ctx)
     run_log_path = log_dir / f"run-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.log"
     try:
-        exit_code = _do_run(
-            config, db_path, dry=False, verbose=False, run_log_path=run_log_path
-        )
+        exit_code = _do_run(config, db_path, dry=False, verbose=False, run_log_path=run_log_path)
         if exit_code == 0:
             progress.newline()
             print(f"  Run log: {run_log_path}")

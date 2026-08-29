@@ -169,9 +169,7 @@ def _execute_one(test: SmokeTest, base_url: str) -> TestFailure | None:
         return TestFailure(
             test_name=test.name,
             reason="status_mismatch",
-            detail=(
-                f"{method} {url}: expected {test.expected_status}, " f"got {response.status_code}"
-            ),
+            detail=(f"{method} {url}: expected {test.expected_status}, got {response.status_code}"),
         )
     return None
 

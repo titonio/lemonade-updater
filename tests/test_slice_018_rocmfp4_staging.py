@@ -250,12 +250,8 @@ def test_rocmfp4_stage_run_treats_nothing_to_commit_as_success(
     resources = fork / "src" / "cpp" / "resources"
     resources.mkdir(parents=True)
     backend_versions = resources / "backend_versions.json"
-    backend_versions.write_text(
-        '{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8"
-    )
-    subprocess.run(
-        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
-    )
+    backend_versions.write_text('{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=fork, check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "--quiet", "-m", "initial"],
         cwd=fork,
@@ -390,12 +386,8 @@ def test_rocmfp4_stage_run_treats_nothing_added_to_commit_as_success(
     resources = fork / "src" / "cpp" / "resources"
     resources.mkdir(parents=True)
     backend_versions = resources / "backend_versions.json"
-    backend_versions.write_text(
-        '{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8"
-    )
-    subprocess.run(
-        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
-    )
+    backend_versions.write_text('{"llamacpp-rocmfp4": {"rocm": "b1293"}}\n', encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=fork, check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "--quiet", "-m", "initial"],
         cwd=fork,
@@ -436,8 +428,7 @@ def test_fetch_upstream_sha_parses_ls_remote_output() -> None:
     ``<sha>\\trefs/heads/<branch>`` output of ``git ls-remote``.
     """
     fake_stdout = (
-        "abc1234deadbeef\trefs/heads/mtp-rocmfp4-strix\n"
-        "ffff0000\trefs/heads/other-branch\n"
+        "abc1234deadbeef\trefs/heads/mtp-rocmfp4-strix\nffff0000\trefs/heads/other-branch\n"
     )
 
     def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
@@ -455,6 +446,7 @@ def test_fetch_upstream_sha_returns_none_on_error() -> None:
     orchestrator then falls back to ``"(unknown)"`` rather than
     failing the whole Run.
     """
+
     def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
         return _fake_completed(returncode=128, stdout="", stderr="fatal: unable to access")
 
@@ -530,9 +522,7 @@ def test_rocmfp4_stage_failure_restores_tracked_contrib_files(
     contrib.mkdir(parents=True)
     (contrib / "version.txt").write_text("b1293\n", encoding="utf-8")
     (contrib / "llama-rocmfp4-server").write_text("staged-binary\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "add", "-A"], cwd=fork, check=True, capture_output=True
-    )
+    subprocess.run(["git", "add", "-A"], cwd=fork, check=True, capture_output=True)
     subprocess.run(
         ["git", "commit", "--quiet", "-m", "initial"],
         cwd=fork,
@@ -558,9 +548,7 @@ def test_rocmfp4_stage_failure_restores_tracked_contrib_files(
 
     assert result.success is False
     # The restore step ran against contrib/rocmfp4.
-    restore_calls = [
-        c for c in calls if c[:2] == ["git", "checkout"] and "contrib/rocmfp4" in c
-    ]
+    restore_calls = [c for c in calls if c[:2] == ["git", "checkout"] and "contrib/rocmfp4" in c]
     assert restore_calls, f"expected git checkout to restore contrib/rocmfp4, got {calls}"
     assert restore_calls[0] == [
         "git",
@@ -894,8 +882,7 @@ def test_gate_a_failure_preserves_branch_and_records_state(tmp_path: Path) -> No
     assert abort_called, "abort_rebase was not called on Gate A failure"
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
-            "SELECT outcome, failure_stage, rocmfp4_sha_after FROM runs "
-            "ORDER BY id DESC LIMIT 1"
+            "SELECT outcome, failure_stage, rocmfp4_sha_after FROM runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
     outcome, failure_stage, rocmfp4_after = row
     assert outcome == "failed"

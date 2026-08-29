@@ -101,7 +101,7 @@ def _list_versioned_tags() -> list[str]:
     proc = _run_docker("images", "--format", "{{.Repository}}:{{.Tag}}", "lemonade")
     if proc.returncode != 0:
         raise RollbackFailed(
-            f"docker images lemonade failed: " f"{proc.stderr.strip() or proc.stdout.strip()}"
+            f"docker images lemonade failed: {proc.stderr.strip() or proc.stdout.strip()}"
         )
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
@@ -111,7 +111,7 @@ def _image_created_at(tag: str) -> str:
     proc = _run_docker("inspect", "--format", "{{.Created}}", tag)
     if proc.returncode != 0:
         raise RollbackFailed(
-            f"docker inspect {tag} failed: " f"{proc.stderr.strip() or proc.stdout.strip()}"
+            f"docker inspect {tag} failed: {proc.stderr.strip() or proc.stdout.strip()}"
         )
     return proc.stdout.strip()
 
@@ -149,7 +149,7 @@ def prune_old(keep_last_n: int = 5) -> None:
         proc = _run_docker("rmi", tag)
         if proc.returncode != 0:
             raise RollbackFailed(
-                f"docker rmi {tag} failed: " f"{proc.stderr.strip() or proc.stdout.strip()}"
+                f"docker rmi {tag} failed: {proc.stderr.strip() or proc.stdout.strip()}"
             )
 
 

@@ -221,9 +221,9 @@ def test_unchanged_upstream_exits_0(tmp_path: Path) -> None:
 
     events = _jsonl_events(second.output)
     skip_events = [e for e in events if e["event"] == "skipped"]
-    assert (
-        skip_events
-    ), f"second run did not emit event=skipped; output:\n{second.output}\nevents: {events}"
+    assert skip_events, (
+        f"second run did not emit event=skipped; output:\n{second.output}\nevents: {events}"
+    )
     # Per the spec, skipped carries reason=upstream_unchanged.
     assert skip_events[0].get("reason") == "upstream_unchanged"
 
@@ -267,9 +267,9 @@ def test_run_records_state_when_upstream_advances(tmp_path: Path) -> None:
         )
     assert r2.exit_code == 0, r2.output
     events = _jsonl_events(r2.output)
-    assert "skipped" not in {
-        e["event"] for e in events
-    }, f"second run short-circuited despite upstream movement; events={events}"
+    assert "skipped" not in {e["event"] for e in events}, (
+        f"second run short-circuited despite upstream movement; events={events}"
+    )
 
     # Now two rows exist.
     with sqlite3.connect(db_path) as conn:
@@ -316,13 +316,13 @@ def test_status_prints_recent_runs(tmp_path: Path) -> None:
 
     # Table mentions the SHA (short form is fine) and outcome.
     short_sha = sha[:7]
-    assert (
-        short_sha in result.output or sha in result.output
-    ), f"status output did not mention upstream SHA {sha!r}:\n{result.output}"
+    assert short_sha in result.output or sha in result.output, (
+        f"status output did not mention upstream SHA {sha!r}:\n{result.output}"
+    )
     # Header row should be present.
-    assert (
-        "outcome" in result.output.lower()
-    ), f"status output missing 'outcome' header:\n{result.output}"
+    assert "outcome" in result.output.lower(), (
+        f"status output missing 'outcome' header:\n{result.output}"
+    )
 
 
 # ----------------------------------------------------------------------
@@ -346,9 +346,9 @@ def test_dry_run_exits_zero_and_writes_no_state(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
 
     events = _jsonl_events(result.output)
-    assert any(
-        e["event"] == "dry_run" for e in events
-    ), f"dry-run did not emit event=dry_run; events={events}"
+    assert any(e["event"] == "dry_run" for e in events), (
+        f"dry-run did not emit event=dry_run; events={events}"
+    )
 
     # No state.db row was written.
     with sqlite3.connect(db_path) as conn:
@@ -383,9 +383,9 @@ def test_dry_run_does_not_short_circuit_real_run(tmp_path: Path) -> None:
         )
     assert r.exit_code == 0, r.output
     events = _jsonl_events(r.output)
-    assert "skipped" not in {
-        e["event"] for e in events
-    }, f"real run after dry-run short-circuited; events={events}"
+    assert "skipped" not in {e["event"] for e in events}, (
+        f"real run after dry-run short-circuited; events={events}"
+    )
 
 
 def test_dry_run_verbose_prints_would_plan(tmp_path: Path) -> None:
@@ -404,9 +404,9 @@ def test_dry_run_verbose_prints_would_plan(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
 
     # Must contain a human-readable plan.
-    assert (
-        "would" in result.output.lower()
-    ), f"--verbose output missing 'would' plan; output:\n{result.output}"
+    assert "would" in result.output.lower(), (
+        f"--verbose output missing 'would' plan; output:\n{result.output}"
+    )
     # Should NOT write a state row.
     with sqlite3.connect(db_path) as conn:
         n = conn.execute("SELECT count(*) FROM runs").fetchone()[0]

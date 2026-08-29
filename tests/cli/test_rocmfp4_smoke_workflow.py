@@ -71,9 +71,7 @@ def _advance_upstream(bare: Path, files: dict[str, str], message: str) -> None:
 def _write_compose_and_smoke(tmp_path: Path) -> Path:
     """Write a compose.yaml and a default smoke-tests.yaml; return compose path."""
     compose_file = tmp_path / "compose.yaml"
-    compose_file.write_text(
-        "services:\n  app:\n    image: lemonade:current\n", encoding="utf-8"
-    )
+    compose_file.write_text("services:\n  app:\n    image: lemonade:current\n", encoding="utf-8")
     smoke_yaml = tmp_path / "smoke-tests.yaml"
     smoke_yaml.write_text(
         "- name: live-probe\n"
@@ -182,8 +180,7 @@ def _drive_workflow(
         compose_file = _write_compose_and_smoke(tmp_path)
         cfg_path = tmp_path / "config.ini"
         recipe_block = (
-            f"\n[smoke]\nbase_url = http://127.0.0.1:{port}\n"
-            f"rocmfp4_recipe = {rocmfp4_recipe}\n"
+            f"\n[smoke]\nbase_url = http://127.0.0.1:{port}\nrocmfp4_recipe = {rocmfp4_recipe}\n"
             if rocmfp4_recipe
             else f"\n[smoke]\nbase_url = http://127.0.0.1:{port}\n"
         )
@@ -259,13 +256,9 @@ def test_rocmfp4_smoke_runs_after_default_smoke_when_sha_changed(tmp_path: Path)
     )
 
     methods_paths = [(e["method"], e["path"]) for e in server_events]
-    assert ("GET", "/live") in methods_paths, (
-        f"default smoke did not run; events={methods_paths}"
-    )
+    assert ("GET", "/live") in methods_paths, f"default smoke did not run; events={methods_paths}"
     chat_posts = [
-        e
-        for e in server_events
-        if e["method"] == "POST" and e["path"] == "/v1/chat/completions"
+        e for e in server_events if e["method"] == "POST" and e["path"] == "/v1/chat/completions"
     ]
     assert len(chat_posts) == 1, (
         f"expected exactly one rocmfp4 smoke POST, got {len(chat_posts)}; events={methods_paths}"
@@ -275,8 +268,7 @@ def test_rocmfp4_smoke_runs_after_default_smoke_when_sha_changed(tmp_path: Path)
     live_idx = next(i for i, e in enumerate(server_events) if e["method"] == "GET")
     chat_idx = next(i for i, e in enumerate(server_events) if e["method"] == "POST")
     assert live_idx < chat_idx, (
-        f"rocmfp4 smoke did not run AFTER default smoke; "
-        f"live at {live_idx}, chat at {chat_idx}"
+        f"rocmfp4 smoke did not run AFTER default smoke; live at {live_idx}, chat at {chat_idx}"
     )
 
     # The rocmfp4 smoke carried the recipe name in the request body.

@@ -107,7 +107,7 @@ def _write_config(
     smoke_base_url: str | None = None,
 ) -> Path:
     cfg = tmp_path / "config.ini"
-    body = "[lemonade.repo]\n" f"path = {repo_path}\n" "[lemonade.rebase]\n" f"branch = {branch}\n"
+    body = f"[lemonade.repo]\npath = {repo_path}\n[lemonade.rebase]\nbranch = {branch}\n"
     if compose_file is not None:
         body += f"[compose]\nfile = {compose_file}\n"
     if smoke_base_url is not None:
@@ -308,9 +308,9 @@ def test_upstream_moved_fast_forward_deploys(tmp_path: Path) -> None:
     # No conflict-resolution events emitted.
     events = _jsonl_events(result.output)
     names = [e["event"] for e in events]
-    assert (
-        "resolve_conflict" not in names
-    ), f"fast-forward should not resolve conflicts; events={names}"
+    assert "resolve_conflict" not in names, (
+        f"fast-forward should not resolve conflicts; events={names}"
+    )
     # Full deploy chain did run.
     for required in ("host_build", "docker_build", "binary_sanity", "tag_current", "executed"):
         assert required in names, f"fast-forward deploy missing {required}; events={names}"
@@ -444,9 +444,9 @@ def test_gate_b_docker_build_failure_records_state(tmp_path: Path) -> None:
             env={"LEMONADE_UPDATER_DB": str(db_path)},
         )
 
-    assert (
-        result.exit_code == 1
-    ), f"gate_b failure should exit 1; got {result.exit_code}: {result.output}"
+    assert result.exit_code == 1, (
+        f"gate_b failure should exit 1; got {result.exit_code}: {result.output}"
+    )
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
@@ -459,9 +459,9 @@ def test_gate_b_docker_build_failure_records_state(tmp_path: Path) -> None:
     assert image_sha_after is None
 
     # No compose-up was called (deploy never started).
-    assert not any(
-        "up" in c for c in compose_calls
-    ), f"compose-up should not run after gate_b failure; got {compose_calls}"
+    assert not any("up" in c for c in compose_calls), (
+        f"compose-up should not run after gate_b failure; got {compose_calls}"
+    )
 
 
 def test_rollback_failure_exits_2(tmp_path: Path) -> None:
@@ -557,9 +557,9 @@ def test_rollback_failure_exits_2(tmp_path: Path) -> None:
     finally:
         server.shutdown()
 
-    assert (
-        result.exit_code == 2
-    ), f"rollback failure should exit 2; got {result.exit_code}: {result.output}"
+    assert result.exit_code == 2, (
+        f"rollback failure should exit 2; got {result.exit_code}: {result.output}"
+    )
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(

@@ -62,8 +62,7 @@ def test_init_db_migrates_legacy_db_without_rocmfp4_columns(tmp_path: Path) -> N
     with sqlite3.connect(db_path) as conn:
         conn.executescript(legacy_ddl)
         conn.execute(
-            "INSERT INTO runs (started_at, outcome, upstream_sha_after) "
-            "VALUES (?, ?, ?)",
+            "INSERT INTO runs (started_at, outcome, upstream_sha_after) VALUES (?, ?, ?)",
             ("2026-06-01T10:00:00+00:00", "success", "legacy-sha"),
         )
         conn.commit()
@@ -105,8 +104,7 @@ def test_init_db_migration_leaves_existing_rows_with_null_rocmfp4(tmp_path: Path
     with sqlite3.connect(db_path) as conn:
         conn.executescript(legacy_ddl)
         conn.execute(
-            "INSERT INTO runs (started_at, outcome, upstream_sha_after) "
-            "VALUES (?, ?, ?)",
+            "INSERT INTO runs (started_at, outcome, upstream_sha_after) VALUES (?, ?, ?)",
             ("2026-06-01T10:00:00+00:00", "success", "legacy-sha"),
         )
         conn.commit()
@@ -114,9 +112,7 @@ def test_init_db_migration_leaves_existing_rows_with_null_rocmfp4(tmp_path: Path
     state.init_db(db_path)
 
     with sqlite3.connect(db_path) as conn:
-        row = conn.execute(
-            "SELECT rocmfp4_sha_before, rocmfp4_sha_after FROM runs"
-        ).fetchone()
+        row = conn.execute("SELECT rocmfp4_sha_before, rocmfp4_sha_after FROM runs").fetchone()
     assert row == (None, None)
 
 
@@ -217,8 +213,7 @@ def test_successful_run_records_both_rocmfp4_shas(tmp_path: Path) -> None:
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
-            "SELECT outcome, rocmfp4_sha_before, rocmfp4_sha_after "
-            "FROM runs WHERE id = ?",
+            "SELECT outcome, rocmfp4_sha_before, rocmfp4_sha_after FROM runs WHERE id = ?",
             (run_id,),
         ).fetchone()
     outcome, before_sha, after_sha = row

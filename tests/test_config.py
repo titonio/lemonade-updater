@@ -25,10 +25,7 @@ def _write(tmp_path: Path, body: str) -> Path:
 def test_load_config_applies_compose_and_smoke_defaults(tmp_path: Path) -> None:
     cfg = _write(
         tmp_path,
-        "[lemonade.repo]\n"
-        "path = /tmp/lemonade\n"
-        "[lemonade.rebase]\n"
-        "branch = lemonade-fork\n",
+        "[lemonade.repo]\npath = /tmp/lemonade\n[lemonade.rebase]\nbranch = lemonade-fork\n",
     )
     config = load_config(cfg)
     assert isinstance(config, Config)

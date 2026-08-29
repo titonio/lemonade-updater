@@ -44,3 +44,14 @@ model = MiniMax/MiniMax-M3
 # ``ANTHROPIC_API_KEY``, etc.). Avoid committing this file when this
 # key is populated.
 api_key =
+
+# StrixHalo image refresh: when enabled, AFTER the main deploy passes
+# its smoke tests (and also on upstream-unchanged runs), the agent fires
+# ``POST /v1/install {"recipe": "llamacpp-strixhalo", "backend":
+# "vulkan-strixhalo"}`` against [smoke] base_url. The server-side
+# build-sha.txt gate rebuilds the StrixHalo runtime image only when the
+# Nathanw1014/strix-halo-llamacpp fork tip moved; otherwise it is a fast
+# no-op. Best-effort: a failure is logged + noted but never rolls back
+# the main deploy. Leave omitted/false to skip the step.
+[strixhalo]
+enabled = false

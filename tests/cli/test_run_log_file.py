@@ -138,6 +138,6 @@ def test_run_writes_per_run_log_file_to_log_dir(tmp_path: Path) -> None:
     assert log_files, f"no run-*.log file under {log_dir}; output:\n{result.output}"
     # First non-empty line is the summary line.
     first = log_files[0].read_text(encoding="utf-8").splitlines()[0]
-    assert _SUMMARY_RE.match(
-        first
-    ), f"first non-empty line of the run log is not a summary line; got: {first!r}"
+    assert _SUMMARY_RE.match(first), (
+        f"first non-empty line of the run log is not a summary line; got: {first!r}"
+    )

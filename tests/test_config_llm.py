@@ -32,10 +32,7 @@ def test_load_config_applies_default_llm_model(tmp_path: Path) -> None:
     """An INI without an ``[llm]`` section loads with model='gpt-4o-mini'."""
     cfg = _write(
         tmp_path,
-        "[lemonade.repo]\n"
-        "path = /tmp/lemonade\n"
-        "[lemonade.rebase]\n"
-        "branch = lemonade-fork\n",
+        "[lemonade.repo]\npath = /tmp/lemonade\n[lemonade.rebase]\nbranch = lemonade-fork\n",
     )
     config = load_config(cfg)
     assert config.llm.model == "gpt-4o-mini"

@@ -44,9 +44,9 @@ def test_tool_registry_contains_exactly_six_tools() -> None:
     from lemonade_updater.resolver.tools import tool_registry
 
     names = {tool.name for tool in tool_registry()}
-    assert (
-        names == _expected_tool_names()
-    ), f"Expected exactly the six ADR-0001 tools, got {sorted(names)}"
+    assert names == _expected_tool_names(), (
+        f"Expected exactly the six ADR-0001 tools, got {sorted(names)}"
+    )
     assert len(names) == 6
 
 
@@ -69,6 +69,6 @@ def test_tool_registry_names_are_case_sensitive_and_lowercase() -> None:
 
     pattern = re.compile(r"^[a-z][a-z0-9_]*$")
     for tool in tool_registry():
-        assert pattern.match(
-            tool.name
-        ), f"Tool name {tool.name!r} does not match lowercase snake_case"
+        assert pattern.match(tool.name), (
+            f"Tool name {tool.name!r} does not match lowercase snake_case"
+        )

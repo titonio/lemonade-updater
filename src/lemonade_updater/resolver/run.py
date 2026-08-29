@@ -30,11 +30,20 @@ only the six read-only tools defined in :mod:`lemonade_updater.resolver.tools`.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import litellm
+from litellm.exceptions import (
+    APIConnectionError,
+    BadGatewayError,
+    InternalServerError,
+    RateLimitError,
+    ServiceUnavailableError,
+    Timeout,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from lemonade_updater.errors import BudgetExhausted
@@ -49,6 +58,36 @@ from lemonade_updater.resolver.prompt import CommitInfo, assemble_base_context
 from lemonade_updater.resolver.tools import tool_registry
 
 CommitsLookup = Callable[[Path], tuple[CommitInfo, CommitInfo]]
+
+_TRANSIENT_EXCEPTIONS = (
+    Timeout,
+    APIConnectionError,
+    RateLimitError,
+    ServiceUnavailableError,
+    InternalServerError,
+    BadGatewayError,
+)
+_TRANSIENT_RETRIES = 3
+
+
+def _completion_with_retry(completion_kwargs: dict[str, Any]) -> Any:
+    """Call ``litellm.completion``, retrying transient errors.
+
+    Retries up to ``_TRANSIENT_RETRIES`` times with exponential backoff
+    (capped at 60s so long retry chains don't stall the run for hours).
+    Non-transient errors (auth, bad request, context-window exceeded)
+    propagate immediately. When the retry budget is exhausted the last
+    exception re-raises so the caller's rollback guard sees it.
+    """
+    for attempt in range(1 + _TRANSIENT_RETRIES):
+        try:
+            return litellm.completion(  # type: ignore[reportUnknownMemberType]
+                **completion_kwargs,
+            )
+        except _TRANSIENT_EXCEPTIONS:
+            if attempt == _TRANSIENT_RETRIES:
+                raise
+            time.sleep(min(60.0, float(2**attempt)))
 
 
 class ResolutionConfig(BaseModel):
@@ -81,6 +120,10 @@ class ResolutionConfig(BaseModel):
         default=None,
         description="Base URL for litellm.completion; None uses the provider default.",
     )
+    llm_timeout: int = Field(
+        default=600,
+        description="Per-request timeout in seconds for litellm.completion.",
+    )
     tool_call_budget: int = Field(
         default=15,
         description="Maximum tool calls per conflict attempt (default 15 per CONTEXT.md).",
@@ -110,7 +153,7 @@ def _build_tool_payloads() -> list[dict[str, Any]]:
 
 _FENCE_RE = re.compile(r"^```(?:\w*)\s*\n?(.*?)\n?```$", re.DOTALL)
 _TRAILING_FENCE_RE = re.compile(r"\n?```\s*$")
-_DELIMITER_RE = re.compile(r"^=*\s*FILE_START\s*=*\s*\n", re.MULTILINE)
+_DELIMITER_RE = re.compile(r"^[\s=<>*-]*FILE_START[\s=<>*-]*\n", re.MULTILINE)
 
 
 def _strip_markdown_fences(content: str) -> str:
@@ -126,9 +169,11 @@ def _strip_markdown_fences(content: str) -> str:
     m = _FENCE_RE.match(stripped)
     if m:
         return m.group(1).strip() + "\n"
-    m = _DELIMITER_RE.search(content)
+    m = None
+    for m_ in _DELIMITER_RE.finditer(content):
+        m = m_
     if m:
-        cleaned = content[m.end():]
+        cleaned = content[m.end() :]
         return _TRAILING_FENCE_RE.sub("", cleaned).strip() + "\n"
     # Only strip trailing fence if one exists; preserve original otherwise
     cleaned = _TRAILING_FENCE_RE.sub("", content)
@@ -171,10 +216,9 @@ def _run_single_attempt(
             completion_kwargs["api_key"] = config.llm_api_key
         if config.llm_api_base:
             completion_kwargs["api_base"] = config.llm_api_base
+        completion_kwargs["timeout"] = config.llm_timeout
 
-        response = litellm.completion(  # type: ignore[reportUnknownMemberType]
-            **completion_kwargs,
-        )
+        response = _completion_with_retry(completion_kwargs)
         state = parse_response(response)
 
         if not state.tool_calls:
@@ -206,6 +250,7 @@ def _run_single_attempt(
                         },
                     )
                 )
+                continue
             local_messages.append(_tool_result_message(call.id, call.name, result))
 
         # Loop continues -- the budget check at the top is the gate.
@@ -334,7 +379,7 @@ def run_resolution(
 
     # All attempts exhausted (each attempt ended in MalformedLlmResponse).
     raise LlmError(
-        f"resolver exhausted {config.max_attempts} attempts " f"for {conflicted_path}: {last_error}"
+        f"resolver exhausted {config.max_attempts} attempts for {conflicted_path}: {last_error}"
     )
 
 

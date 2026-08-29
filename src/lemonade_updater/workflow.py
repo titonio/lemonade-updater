@@ -46,7 +46,18 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lemonade_updater import backup, deploy, git_ops, images, log, progress, rocmfp4, smoke, state
+from lemonade_updater import (
+    backup,
+    deploy,
+    git_ops,
+    images,
+    log,
+    progress,
+    rocmfp4,
+    smoke,
+    state,
+    strixhalo,
+)
 from lemonade_updater.build import BuildResult, binary_sanity, docker_build, host_build
 from lemonade_updater.config import Config
 from lemonade_updater.errors import (
@@ -254,9 +265,7 @@ class _RepoToolRunner:
         if not str(resolved).startswith(str(self._repo.resolve())):
             return f"error: path {args.path!r} is outside repo {self._repo}"
         if resolved.is_dir():
-            return (
-                f"error: path {args.path!r} is a directory; use list_dir instead"
-            )
+            return f"error: path {args.path!r} is a directory; use list_dir instead"
         try:
             return resolved.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -457,9 +466,7 @@ def _gather_commit_info(repo_path: Path, file_path: Path, side: str) -> CommitIn
 # ---------------------------------------------------------------------
 
 
-_FENCE_RE = re.compile(
-    r"^```(?:\w*)\s*\n?(.*?)\n?```$", re.DOTALL
-)
+_FENCE_RE = re.compile(r"^```(?:\w*)\s*\n?(.*?)\n?```$", re.DOTALL)
 _TRAILING_FENCE_RE = re.compile(r"\n?```\s*$")
 _DELIMITER_RE = re.compile(r"^=*\s*FILE_START\s*=*\s*\n", re.MULTILINE)
 
@@ -476,7 +483,7 @@ def _strip_markdown_fences(content: str) -> str:
         return m.group(1).strip() + "\n"
     m = _DELIMITER_RE.search(content)
     if m:
-        cleaned = content[m.end():]
+        cleaned = content[m.end() :]
         return _TRAILING_FENCE_RE.sub("", cleaned).strip() + "\n"
     cleaned = _TRAILING_FENCE_RE.sub("", content)
     if cleaned != content:
@@ -513,6 +520,11 @@ def _stage_and_continue(repo_path: Path, resolved_path: Path, resolved_content: 
     )
     if cont_proc.returncode != 0:
         combined = (cont_proc.stdout or "") + "\n" + (cont_proc.stderr or "")
+        if "no rebase in progress" in combined.lower():
+            # The rebase already completed (an earlier --continue
+            # fast-forwarded through the remaining commits). Nothing
+            # left to continue; the staged file is part of the final tree.
+            return
         if "no changes added to commit" in combined.lower():
             # The LLM produced output identical to what's already on
             # disk. Stage with --allow-empty so the rebase can move on.
@@ -662,6 +674,12 @@ def _resolve_conflicts(
     llm_calls = 0
     rebase_commits = 0
     for conflicted_path in conflicted_paths:
+        # A previous --continue may have applied the current commit and
+        # fast-forwarded through more, completing the rebase or landing
+        # on a different file. Re-check the live unmerged set so we never
+        # invoke the LLM on a file that is no longer in conflict.
+        if conflicted_path not in set(git_ops.conflicted_files(repo_path)):
+            continue
         progress.substep(str(conflicted_path.relative_to(repo_path)))
         log.emit(
             "resolve_conflict",
@@ -1078,6 +1096,7 @@ def run_workflow(
             llm_model=config.llm.model,
             llm_api_key=config.llm.api_key,
             llm_api_base=config.llm.api_base,
+            llm_timeout=config.llm.timeout,
             tool_call_budget=DEFAULT_TOOL_CALL_BUDGET,
             max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
         )
@@ -1090,14 +1109,14 @@ def run_workflow(
     with _RunLogCapture(run_log_path=run_log_path) as cap:
         with progress.enter():
             outcome = _run_workflow_body(
-            config=config,
-            db_path=db_path,
-            started_at_dt=started_at_dt,
-            started_at=started_at,
-            resolution_config=resolution_config,
-            cap=cap,
-            rocmfp4_sha_after=rocmfp4_sha_after,
-        )
+                config=config,
+                db_path=db_path,
+                started_at_dt=started_at_dt,
+                started_at=started_at,
+                resolution_config=resolution_config,
+                cap=cap,
+                rocmfp4_sha_after=rocmfp4_sha_after,
+            )
     return outcome
 
 
@@ -1170,6 +1189,13 @@ def _run_workflow_body(
             last_successful_sha=last_successful,
         )
         progress.substep("Upstream unchanged", "nothing to do")
+        if config.strixhalo.enabled:
+            progress.step("StrixHalo image refresh", "no-op when fork tip unchanged")
+            sh_status = strixhalo.update(config.smoke_base_url, enabled=True)
+            if sh_status == strixhalo.STATUS_SUCCESS:
+                progress.ok()
+            else:
+                progress.fail(sh_status)
         return _finalize(
             RunOutcome(
                 exit_code=0,
@@ -1242,10 +1268,7 @@ def _run_workflow_body(
                         conflicts_total=conflicts_total,
                         conflicts_resolved_by_llm=conflicts_resolved_by_llm,
                         llm_calls=llm_calls,
-                        notes=(
-                            f"resolve unhandled exception "
-                            f"({type(exc).__name__}): {exc}"
-                        ),
+                        notes=(f"resolve unhandled exception ({type(exc).__name__}): {exc}"),
                     )
                 )
             rebase_commits += rc_added
@@ -1747,6 +1770,22 @@ def _run_workflow_body(
                         notes=notes,
                     )
                 )
+
+    # 6c. StrixHalo image refresh (best-effort, post-deploy). Fires
+    # ``POST /v1/install`` so the StrixHalo runtime image tracks the
+    # ``Nathanw1014/strix-halo-llamacpp`` fork tip; the server-side
+    # ``build-sha.txt`` gate no-ops when unchanged. A failure is
+    # logged and noted but never rolls back the (already-smoke-tested)
+    # main deploy nor fails the Run.
+    if config.strixhalo.enabled:
+        progress.step("StrixHalo image refresh", "no-op when fork tip unchanged")
+        sh_status = strixhalo.update(config.smoke_base_url, enabled=True)
+        log.emit("strixhalo_refresh_status", status=sh_status)
+        if sh_status != strixhalo.STATUS_SUCCESS:
+            notes_acc.append(f"strixhalo refresh {sh_status}")
+            progress.fail(sh_status)
+        else:
+            progress.ok()
 
     # 7. record run + emit executed
     progress.ok()

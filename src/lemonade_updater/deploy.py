@@ -25,9 +25,7 @@ from lemonade_updater.errors import DeployError  # noqa: F401 -- re-exported
 # Regex to parse the container name from a "container name is already in use"
 # error. Docker quotes the name with a leading ``/``, e.g.
 # ``"/lemonade-server" is already in use``.
-_CONTAINER_CONFLICT_RE = re.compile(
-    r'The container name "(?:/)?([^"]+)" is already in use'
-)
+_CONTAINER_CONFLICT_RE = re.compile(r'The container name "(?:/)?([^"]+)" is already in use')
 
 DEFAULT_PROJECT_NAME = "lemonade-updater"
 

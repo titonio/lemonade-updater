@@ -71,10 +71,7 @@ def _write_config_with_smoke(
     db_path: Path,
     rocmfp4_recipe: str | None,
 ) -> Path:
-    body = (
-        f"[lemonade.repo]\npath = {repo_path}\n"
-        f"[lemonade.rebase]\nbranch = {branch}\n"
-    )
+    body = f"[lemonade.repo]\npath = {repo_path}\n[lemonade.rebase]\nbranch = {branch}\n"
     if rocmfp4_recipe is not None:
         body += f"[smoke]\nrocmfp4_recipe = {rocmfp4_recipe}\n"
     cfg = tmp_path / "config.ini"
@@ -127,9 +124,7 @@ def test_dry_run_reports_rocmfp4_smoke_skipped_when_no_recipe(tmp_path: Path) ->
 
     events = _jsonl_events(result.output)
     rocmfp4_events = [e for e in events if e.get("event") == "rocmfp4_smoke"]
-    assert rocmfp4_events, (
-        f"dry-run did not emit event=rocmfp4_smoke; events={events}"
-    )
+    assert rocmfp4_events, f"dry-run did not emit event=rocmfp4_smoke; events={events}"
 
     payload = rocmfp4_events[0]
     assert payload.get("status") == "skipped", (
@@ -165,9 +160,7 @@ def test_dry_run_reports_rocmfp4_smoke_planned_when_recipe_set(tmp_path: Path) -
 
     events = _jsonl_events(result.output)
     rocmfp4_events = [e for e in events if e.get("event") == "rocmfp4_smoke"]
-    assert rocmfp4_events, (
-        f"dry-run did not emit event=rocmfp4_smoke; events={events}"
-    )
+    assert rocmfp4_events, f"dry-run did not emit event=rocmfp4_smoke; events={events}"
 
     payload = rocmfp4_events[0]
     assert payload.get("status") == "planned", (

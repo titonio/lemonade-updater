@@ -45,9 +45,9 @@ def test_production_smoke_tests_yaml_includes_tiny_chat_completion() -> None:
     """The fixture must include a tiny ``POST /v1/chat/completions`` call."""
     tests = smoke.load_tests(FIXTURE_PATH)
     chat_tests = [t for t in tests if t.method == "POST" and t.path == "/v1/chat/completions"]
-    assert (
-        chat_tests
-    ), f"production smoke-tests.yaml missing POST /v1/chat/completions; got {tests!r}"
+    assert chat_tests, (
+        f"production smoke-tests.yaml missing POST /v1/chat/completions; got {tests!r}"
+    )
     chat = chat_tests[0]
     # The prompt is "hi" (or similar tiny string) so a small model
     # returns within the timeout.
@@ -55,15 +55,15 @@ def test_production_smoke_tests_yaml_includes_tiny_chat_completion() -> None:
     assert messages, f"chat-completions probe must carry messages; got {chat.body!r}"
     user_messages = [m for m in messages if m.get("role") == "user"]
     assert user_messages, f"chat-completions probe must have a user message; got {messages!r}"
-    assert isinstance(
-        user_messages[0].get("content"), str
-    ), f"user message content must be a string; got {user_messages[0]!r}"
+    assert isinstance(user_messages[0].get("content"), str), (
+        f"user message content must be a string; got {user_messages[0]!r}"
+    )
     # Tiny = short content. Per the spec we want a small prompt that
     # returns within 10s on a freshly-deployed container.
-    assert (
-        len(user_messages[0]["content"]) <= 32
-    ), f"production chat-completions prompt should be tiny; got {user_messages[0]!r}"
+    assert len(user_messages[0]["content"]) <= 32, (
+        f"production chat-completions prompt should be tiny; got {user_messages[0]!r}"
+    )
     # Timeout <= 10s per the spec.
-    assert (
-        chat.timeout_seconds <= 10.0
-    ), f"production chat-completions timeout should be <= 10s; got {chat.timeout_seconds!r}"
+    assert chat.timeout_seconds <= 10.0, (
+        f"production chat-completions timeout should be <= 10s; got {chat.timeout_seconds!r}"
+    )

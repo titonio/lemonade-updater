@@ -72,9 +72,9 @@ def test_log_subcommand_prints_summary_lines_in_reverse_chronological_order(
     assert "run_id=1" in out
     assert "run_id=2" in out
     # Newer (run_id=2) is printed first.
-    assert out.index("run_id=2") < out.index(
-        "run_id=1"
-    ), f"newer log should be printed first; got:\n{out}"
+    assert out.index("run_id=2") < out.index("run_id=1"), (
+        f"newer log should be printed first; got:\n{out}"
+    )
 
 
 def test_log_subcommand_respects_limit(tmp_path: Path) -> None:

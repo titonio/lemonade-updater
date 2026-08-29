@@ -126,9 +126,7 @@ def _update_backend_versions_json(repo_path: Path, new_version: str) -> None:
     data = json.loads(backend_versions_path.read_text(encoding="utf-8"))
     key0, key1 = ROCMFP4_VERSION_KEY
     data.setdefault(key0, {})[key1] = new_version
-    backend_versions_path.write_text(
-        json.dumps(data, indent=2) + "\n", encoding="utf-8"
-    )
+    backend_versions_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def _clear_contrib(repo_path: Path) -> None:
@@ -226,9 +224,7 @@ def stage(
     if not enabled:
         return StageResult(success=True, version=None, rocmfp4_sha=None)
 
-    proc = _run(
-        ["bash", str(BUILD_AND_STAGE_SCRIPT)], cwd=repo_path
-    )
+    proc = _run(["bash", str(BUILD_AND_STAGE_SCRIPT)], cwd=repo_path)
     if proc.returncode != 0:
         emit(
             "preflight_failed",
@@ -325,10 +321,7 @@ def stage(
         # ``git clean`` step above should make the second message
         # unreachable in practice, but we cover both for safety.
         combined = (commit_proc.stdout or "") + (commit_proc.stderr or "")
-        if (
-            "nothing to commit" in combined
-            or "nothing added to commit" in combined
-        ):
+        if "nothing to commit" in combined or "nothing added to commit" in combined:
             return StageResult(
                 success=True,
                 version=version,

@@ -240,9 +240,9 @@ def test_clean_rebase_exits_0(tmp_path: Path) -> None:
     assert upstream_after  # recorded
     # Slice 009: Gate B ran and tagged lemonade:current; image_sha_after
     # recorded on the row.
-    assert (
-        image_sha_after == "sha256:deadbeefcafe"
-    ), f"image_sha_after should be the mock docker Id; got {image_sha_after!r}"
+    assert image_sha_after == "sha256:deadbeefcafe", (
+        f"image_sha_after should be the mock docker Id; got {image_sha_after!r}"
+    )
 
     # Events emitted in order: fetch_upstream, capture_backup, start_rebase,
     # host_build, record_run, executed.
@@ -412,9 +412,9 @@ def test_budget_exhausted_aborts_rebase(tmp_path: Path) -> None:
     )
 
     # git rebase --abort was called.
-    assert any(
-        call[:3] == ["git", "rebase", "--abort"] for call in git_calls
-    ), f"git rebase --abort was not called; git_calls={git_calls}"
+    assert any(call[:3] == ["git", "rebase", "--abort"] for call in git_calls), (
+        f"git rebase --abort was not called; git_calls={git_calls}"
+    )
 
     # State row: failed, failure_stage=resolve.
     with sqlite3.connect(db_path) as conn:

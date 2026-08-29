@@ -39,9 +39,9 @@ def test_production_cutover_explains_how_to_clone_fork() -> None:
     next_heading = rest.find("\n## ", len("## Production cutover"))
     section = rest if next_heading < 0 else rest[:next_heading]
     section_lower = section.lower()
-    assert (
-        "clone" in section_lower
-    ), f"Production cutover section should mention cloning the fork; got:\n{section}"
+    assert "clone" in section_lower, (
+        f"Production cutover section should mention cloning the fork; got:\n{section}"
+    )
 
 
 def test_production_cutover_explains_config_ini_pointer() -> None:
@@ -52,14 +52,14 @@ def test_production_cutover_explains_config_ini_pointer() -> None:
     next_heading = rest.find("\n## ", len("## Production cutover"))
     section = rest if next_heading < 0 else rest[:next_heading]
     section_lower = section.lower()
-    assert (
-        "config.ini" in section_lower
-    ), f"Production cutover section should mention config.ini; got:\n{section}"
+    assert "config.ini" in section_lower, (
+        f"Production cutover section should mention config.ini; got:\n{section}"
+    )
     # It must mention the lemonade.repo.path key, since that is the
     # only thing an operator needs to change to point at a new fork.
-    assert (
-        "lemonade.repo.path" in section_lower or "repo.path" in section_lower
-    ), f"Production cutover section should mention lemonade.repo.path; got:\n{section}"
+    assert "lemonade.repo.path" in section_lower or "repo.path" in section_lower, (
+        f"Production cutover section should mention lemonade.repo.path; got:\n{section}"
+    )
 
 
 def test_production_cutover_explains_dry_run_before_cron() -> None:
@@ -70,9 +70,9 @@ def test_production_cutover_explains_dry_run_before_cron() -> None:
     next_heading = rest.find("\n## ", len("## Production cutover"))
     section = rest if next_heading < 0 else rest[:next_heading]
     section_lower = section.lower()
-    assert (
-        "dry-run" in section_lower or "dry run" in section_lower
-    ), f"Production cutover section should mention dry-run; got:\n{section}"
-    assert (
-        "cron" in section_lower
-    ), f"Production cutover section should mention cron; got:\n{section}"
+    assert "dry-run" in section_lower or "dry run" in section_lower, (
+        f"Production cutover section should mention dry-run; got:\n{section}"
+    )
+    assert "cron" in section_lower, (
+        f"Production cutover section should mention cron; got:\n{section}"
+    )

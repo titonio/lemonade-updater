@@ -97,7 +97,7 @@ def _write_config(
     smoke_base_url: str | None = None,
 ) -> Path:
     cfg = tmp_path / "config.ini"
-    body = "[lemonade.repo]\n" f"path = {repo_path}\n" "[lemonade.rebase]\n" f"branch = {branch}\n"
+    body = f"[lemonade.repo]\npath = {repo_path}\n[lemonade.rebase]\nbranch = {branch}\n"
     if compose_file is not None:
         body += f"[compose]\nfile = {compose_file}\n"
     if smoke_base_url is not None:
@@ -321,9 +321,9 @@ def test_clean_run_with_passing_smoke_exits_0(tmp_path: Path) -> None:
     )
 
     # compose_up was invoked with the configured compose file.
-    assert any(
-        "up" in c and str(compose_file) in " ".join(c) for c in compose_calls
-    ), f"compose up not invoked: {compose_calls}"
+    assert any("up" in c and str(compose_file) in " ".join(c) for c in compose_calls), (
+        f"compose up not invoked: {compose_calls}"
+    )
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
@@ -400,9 +400,9 @@ def test_smoke_failure_triggers_revert(tmp_path: Path) -> None:
 
     # Rollback compose-up was invoked (>= 2 compose up calls: initial + rollback).
     up_calls = [c for c in compose_calls if "up" in c]
-    assert (
-        len(up_calls) >= 2
-    ), f"expected compose-up for initial deploy + rollback; got {compose_calls}"
+    assert len(up_calls) >= 2, (
+        f"expected compose-up for initial deploy + rollback; got {compose_calls}"
+    )
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
@@ -414,9 +414,9 @@ def test_smoke_failure_triggers_revert(tmp_path: Path) -> None:
 
     events = _jsonl_events(result.output)
     names = [str(e["event"]) for e in events]
-    assert any(
-        n.startswith("rollback") for n in names
-    ), f"expected a rollback_* event in events={names}"
+    assert any(n.startswith("rollback") for n in names), (
+        f"expected a rollback_* event in events={names}"
+    )
 
 
 def test_compose_up_failure_triggers_revert(tmp_path: Path) -> None:
@@ -494,9 +494,9 @@ def test_compose_up_failure_triggers_revert(tmp_path: Path) -> None:
                     env={"LEMONADE_UPDATER_DB": str(db_path)},
                 )
 
-    assert (
-        result.exit_code == 1
-    ), f"run should exit 1 when compose-up fails; got {result.exit_code}: {result.output}"
+    assert result.exit_code == 1, (
+        f"run should exit 1 when compose-up fails; got {result.exit_code}: {result.output}"
+    )
 
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
@@ -600,7 +600,7 @@ def test_rollback_failure_records_rollback_stage(tmp_path: Path) -> None:
 
     # Exit code: orchestrator exits 2 on rollback failure.
     assert result.exit_code in (1, 2), (
-        f"expected exit 1 or 2 on rollback failure; got {result.exit_code}: " f"{result.output}"
+        f"expected exit 1 or 2 on rollback failure; got {result.exit_code}: {result.output}"
     )
 
     with sqlite3.connect(db_path) as conn:
