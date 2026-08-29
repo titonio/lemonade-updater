@@ -68,6 +68,7 @@ _TRANSIENT_EXCEPTIONS = (
     BadGatewayError,
 )
 _TRANSIENT_RETRIES = 3
+_RATE_LIMIT_SLEEP_SECONDS = 20 * 60
 
 
 def _completion_with_retry(completion_kwargs: dict[str, Any]) -> Any:
@@ -84,6 +85,13 @@ def _completion_with_retry(completion_kwargs: dict[str, Any]) -> Any:
             return litellm.completion(  # type: ignore[reportUnknownMemberType]
                 **completion_kwargs,
             )
+        except RateLimitError:
+            # Provider usage limits (e.g. "5-hour usage limit reached")
+            # reset on a wall-clock window, typically 15-60 min. Short
+            # exponential backoff can never outlast that, so wait it out.
+            if attempt == _TRANSIENT_RETRIES:
+                raise
+            time.sleep(_RATE_LIMIT_SLEEP_SECONDS)
         except _TRANSIENT_EXCEPTIONS:
             if attempt == _TRANSIENT_RETRIES:
                 raise
