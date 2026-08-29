@@ -191,6 +191,8 @@ def _passthrough_subprocess(cmd: list[str], *args: Any, **kwargs: Any) -> _Subpr
     if cmd[:1] == ["docker"]:
         if cmd[1] == "build":
             return _fake_completed(returncode=0)
+        if cmd[1] == "compose":
+            return _fake_completed(returncode=0)
         if cmd[1] == "run":
             return _fake_completed(returncode=0)
         if cmd[1] == "inspect":

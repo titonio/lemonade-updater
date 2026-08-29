@@ -1719,6 +1719,60 @@ def _run_workflow_body(
     smoke_yaml = compose_file.parent / "smoke-tests.yaml"
 
     progress.step("Deploy & smoke test")
+    # compose_up is the deploy step and must run even when smoke tests
+    # are absent; smoke-tests.yaml is the optional verification layer.
+    try:
+        deploy.compose_up(compose_file, project_name=deploy.DEFAULT_PROJECT_NAME)
+        log.emit(
+            "compose_up",
+            project=deploy.DEFAULT_PROJECT_NAME,
+            file=str(compose_file),
+        )
+    except DeployError as exc:
+        notes = "; ".join([f"gate C (compose up) failed: {exc}", *(notes_acc or [])]).strip("; ")
+        rollback_outcome = _rollback_to_backup(
+            config=config,
+            db_path=db_path,
+            compose_file=compose_file,
+            backup_ref=backup_ref,
+            current_image_sha=image_sha_after,
+            started_at=started_at,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes_acc=notes_acc,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+        )
+        if rollback_outcome is not None:
+            return _finalize(rollback_outcome)
+        _record_outcome(
+            db_path,
+            started_at=started_at,
+            outcome_value=state.OUTCOME_FAILED,
+            failure_stage=state.FAILURE_STAGE_GATE_C,
+            upstream_sha_before=upstream_sha_before,
+            upstream_sha_after=upstream_sha,
+            notes=notes,
+            rebase_commits=rebase_commits,
+            conflicts_total=conflicts_total,
+            conflicts_resolved_by_llm=conflicts_resolved_by_llm,
+            llm_calls=llm_calls,
+            image_sha_after=image_sha_after,
+        )
+        return _finalize(
+            RunOutcome(
+                exit_code=1,
+                outcome=state.OUTCOME_FAILED,
+                failure_stage=state.FAILURE_STAGE_GATE_C,
+                upstream_sha_before=upstream_sha_before,
+                upstream_sha_after=upstream_sha,
+                image_sha_after=image_sha_after,
+                notes=notes,
+            )
+        )
+
     if not smoke_yaml.exists():
         # No smoke-tests.yaml: emit a structured skip and proceed as
         # Gate C passed. This keeps slice-008/009 fixtures (which
@@ -1737,60 +1791,6 @@ def _run_workflow_body(
             path=str(smoke_yaml),
             count=len(smoke_tests),
         )
-        try:
-            deploy.compose_up(compose_file, project_name=deploy.DEFAULT_PROJECT_NAME)
-            log.emit(
-                "compose_up",
-                project=deploy.DEFAULT_PROJECT_NAME,
-                file=str(compose_file),
-            )
-        except DeployError as exc:
-            notes = "; ".join([f"gate C (compose up) failed: {exc}", *(notes_acc or [])]).strip(
-                "; "
-            )
-            rollback_outcome = _rollback_to_backup(
-                config=config,
-                db_path=db_path,
-                compose_file=compose_file,
-                backup_ref=backup_ref,
-                current_image_sha=image_sha_after,
-                started_at=started_at,
-                upstream_sha_before=upstream_sha_before,
-                upstream_sha_after=upstream_sha,
-                notes_acc=notes_acc,
-                rebase_commits=rebase_commits,
-                conflicts_total=conflicts_total,
-                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
-                llm_calls=llm_calls,
-            )
-            if rollback_outcome is not None:
-                return _finalize(rollback_outcome)
-            _record_outcome(
-                db_path,
-                started_at=started_at,
-                outcome_value=state.OUTCOME_FAILED,
-                failure_stage=state.FAILURE_STAGE_GATE_C,
-                upstream_sha_before=upstream_sha_before,
-                upstream_sha_after=upstream_sha,
-                notes=notes,
-                rebase_commits=rebase_commits,
-                conflicts_total=conflicts_total,
-                conflicts_resolved_by_llm=conflicts_resolved_by_llm,
-                llm_calls=llm_calls,
-                image_sha_after=image_sha_after,
-            )
-            return _finalize(
-                RunOutcome(
-                    exit_code=1,
-                    outcome=state.OUTCOME_FAILED,
-                    failure_stage=state.FAILURE_STAGE_GATE_C,
-                    upstream_sha_before=upstream_sha_before,
-                    upstream_sha_after=upstream_sha,
-                    image_sha_after=image_sha_after,
-                    notes=notes,
-                )
-            )
-
         smoke_result = smoke.run_tests(smoke_tests, config.smoke_base_url)
         log.emit(
             "smoke_run",

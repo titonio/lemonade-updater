@@ -166,6 +166,8 @@ def _passthrough_subprocess(cmd: list[str], *args: Any, **kwargs: Any) -> _Subpr
                 stdout="mocking docker build\n",
                 stderr="",
             )
+        if cmd[1] == "compose":
+            return _fake_completed(returncode=0)
         if cmd[1] == "run":
             # `docker run --rm <image> lemond --help` for binary_sanity.
             return _fake_completed(returncode=0, stdout="lemond --help\n", stderr="")

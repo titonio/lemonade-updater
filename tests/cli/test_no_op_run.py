@@ -66,6 +66,8 @@ def _mock_docker_subprocess(
         )
     if cmd[1] == "build":
         return _fake_completed(returncode=0, stdout="mocking docker build\n", stderr="")
+    if cmd[1] == "compose":
+        return _fake_completed(returncode=0)
     if cmd[1] == "run":
         return _fake_completed(returncode=0, stdout="lemond --help\n", stderr="")
     if cmd[1] == "inspect":
