@@ -1308,6 +1308,20 @@ def _run_workflow_body(
             last_successful_sha=last_successful,
         )
         progress.substep("Upstream unchanged", "nothing to do")
+        # Re-assert the deploy even when upstream hasn't moved: the
+        # container may have crashed since the last run. compose_up is
+        # idempotent, so this is a no-op for an already-running stack.
+        try:
+            deploy.compose_up(
+                config.compose_file, project_name=deploy.DEFAULT_PROJECT_NAME
+            )
+            log.emit(
+                "compose_up",
+                project=deploy.DEFAULT_PROJECT_NAME,
+                file=str(config.compose_file),
+            )
+        except DeployError as exc:
+            log.emit("compose_up_failed", level="warning", error=str(exc))
         if config.strixhalo.enabled:
             progress.step("StrixHalo image refresh", "no-op when fork tip unchanged")
             sh_status = strixhalo.update(config.smoke_base_url, enabled=True)
