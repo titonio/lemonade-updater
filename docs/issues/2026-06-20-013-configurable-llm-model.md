@@ -54,6 +54,50 @@ A completed slice is demoable by:
 - [ ] `uv run pre-commit run --all-files` exits 0.
 - [ ] `uv run pytest tests/ -q` shows all prior + new tests passing (151 + new).
 
+## Subsequent: Fallback model support
+
+After the primary model is configurable, the next logical enhancement is
+adding a fallback model. This addresses failure modes where the primary
+model may fail due to connection issues, exhaustion of API credits, or
+other transient or persistent failures.
+
+### What to add
+
+1. **`config.ini`** gains `fallback_model`, `fallback_api_key`, and
+   `fallback_api_base` fields in the `[llm]` section.
+2. **`LLMConfig` Pydantic model** gains three new optional fields with `None`
+   defaults (`fallback_model`, `fallback_api_key`, `fallback_api_base`).
+3. **`workflow.py`** passes these fields through to `ResolutionConfig` when
+   constructing it from the `Config` object.
+4. **`run_resolution()`** attempts primary model first, then fallback if
+   configured. Fallback is only tried when primary model exhausts all
+   `max_attempts` without producing a clean exit.
+5. **Logging** adds INFO-level log when switching to fallback.
+
+### Design rationale
+
+- **Trigger condition**: Fallback is used only when ALL primary attempts
+  exhaust (LlmError raised after max_attempts retries). This mirrors the
+  existing retry behavior for transient errors and keeps the logic
+  centralized.
+- **Fallback behavior**: After fallback fails, raise LlmError immediately.\  No additional retries or chains, keeping the configuration simple and
+  error reporting clear.
+- **Configuration separation**: Fallback config (model, api_key, api_base)
+  is independent from primary. Users may swap providers entirely for the
+  fallback.
+- **Config section**: Extend `[llm]` section with fallback_* fields to keep
+  related settings together and avoid section proliferation.
+
+### Acceptance criteria
+
+- [ ] `config.ini.example` has example `fallback_model` lines.
+- [ ] `LLMConfig` has fallback_* fields with `None` defaults.
+- [ ] `workflow.py` passes fallback_* to `ResolutionConfig`.
+- [ ] `run_resolution()` tries primary, then fallback if configured.
+- [ ] INFO log emitted when falling back.
+- [ ] All existing tests pass (new fields are optional).
+- [ ] Pyright and linting pass.
+
 ## Blocked by
 
 None — can start immediately. This slice does not depend on any other slice

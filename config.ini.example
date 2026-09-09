@@ -36,6 +36,10 @@ mode = fixture
 # constant so existing deployments see no change. Operators can swap
 # in any model id that litellm routes -- e.g. ``anthropic/claude-3-5-sonnet``,
 # ``MiniMax/MiniMax-M3``, ``ollama/llama3``, etc. -- without editing code.
+#
+# Optional fallback model: when the primary model fails completely
+# (all retry attempts exhausted and raises LlmError), the resolver will
+# use this fallback model with its own configuration below.
 [llm]
 model = MiniMax/MiniMax-M3
 # Optional API key. When set it is forwarded to ``litellm.completion``
@@ -44,6 +48,19 @@ model = MiniMax/MiniMax-M3
 # ``ANTHROPIC_API_KEY``, etc.). Avoid committing this file when this
 # key is populated.
 api_key =
+# Optional API base URL. When set, litellm uses this base for model
+# requests instead of the provider default.
+api_base =
+# Optional timeout in seconds for each litellm.completion request.
+# Defaults to 600 seconds.
+timeout =
+# Optional fallback model: when the primary model fails completely,
+# the resolver will use this model instead. Supports provider-specific
+# IDs like ``local/llama3`` or ``ollama/llama3`` with its own api_key
+# and api_base if provided.
+fallback_model =
+fallback_api_key =
+fallback_api_base =
 
 # StrixHalo image refresh: when enabled, AFTER the main deploy passes
 # its smoke tests (and also on upstream-unchanged runs), the agent fires

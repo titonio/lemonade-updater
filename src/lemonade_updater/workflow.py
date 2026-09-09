@@ -1216,6 +1216,9 @@ def run_workflow(
             llm_api_key=config.llm.api_key,
             llm_api_base=config.llm.api_base,
             llm_timeout=config.llm.timeout,
+            fallback_model=config.llm.fallback_model,
+            fallback_api_key=config.llm.fallback_api_key,
+            fallback_api_base=config.llm.fallback_api_base,
             tool_call_budget=DEFAULT_TOOL_CALL_BUDGET,
             max_attempts=1,  # one LLM attempt per conflict; gate A retries are separate
         )

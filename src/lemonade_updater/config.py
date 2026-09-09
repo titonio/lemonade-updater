@@ -59,6 +59,11 @@ class LLMConfig(BaseModel):
     forwarded to ``litellm.completion`` as ``api_key=...``. Litellm's
     own env-var lookups (e.g. ``OPENAI_API_KEY``, ``MINIMAX_API_KEY``)
     still take precedence when ``api_key`` is left blank.
+
+    When the primary model fails completely (all retry attempts
+    exhausted and raises :class:`LlmError`), the resolver will try
+    a configured ``fallback_model`` with its own
+    ``fallback_api_key`` and ``fallback_api_base`` settings.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -67,6 +72,9 @@ class LLMConfig(BaseModel):
     api_key: str | None = None
     api_base: str | None = None
     timeout: int = 600
+    fallback_model: str | None = None
+    fallback_api_key: str | None = None
+    fallback_api_base: str | None = None
 
 
 class SmokeConfig(BaseModel):
@@ -260,6 +268,11 @@ def load_config(path: Path) -> Config:
     llm_api_key: str | None = None
     llm_api_base: str | None = None
     llm_timeout = 600
+    # Fallback model configuration. When primary model fails completely,
+    # the resolver will use these settings instead.
+    llm_fallback_model: str | None = None
+    llm_fallback_api_key: str | None = None
+    llm_fallback_api_base: str | None = None
     if parser.has_section("llm"):
         if parser.has_option("llm", "model"):
             raw = parser.get("llm", "model").strip()
@@ -275,6 +288,18 @@ def load_config(path: Path) -> Config:
                 llm_api_base = raw
         if parser.has_option("llm", "timeout"):
             llm_timeout = parser.getint("llm", "timeout")
+        if parser.has_option("llm", "fallback_model"):
+            raw = parser.get("llm", "fallback_model").strip()
+            if raw:
+                llm_fallback_model = raw
+        if parser.has_option("llm", "fallback_api_key"):
+            raw = parser.get("llm", "fallback_api_key").strip()
+            if raw:
+                llm_fallback_api_key = raw
+        if parser.has_option("llm", "fallback_api_base"):
+            raw = parser.get("llm", "fallback_api_base").strip()
+            if raw:
+                llm_fallback_api_base = raw
 
     return Config(
         lemonade_repo_path=repo_path,
@@ -287,6 +312,9 @@ def load_config(path: Path) -> Config:
             api_key=llm_api_key,
             api_base=llm_api_base,
             timeout=llm_timeout,
+            fallback_model=llm_fallback_model,
+            fallback_api_key=llm_fallback_api_key,
+            fallback_api_base=llm_fallback_api_base,
         ),
         smoke=SmokeConfig(rocmfp4_recipe=rocmfp4_recipe),
         rocmfp4=RocmFP4Config(enabled=rocmfp4_enabled),

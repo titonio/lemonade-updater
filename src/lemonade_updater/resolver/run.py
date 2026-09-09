@@ -29,6 +29,7 @@ only the six read-only tools defined in :mod:`lemonade_updater.resolver.tools`.
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -56,6 +57,8 @@ from lemonade_updater.resolver.client import (
 from lemonade_updater.resolver.errors import LlmError, ToolNotAllowed
 from lemonade_updater.resolver.prompt import CommitInfo, assemble_base_context
 from lemonade_updater.resolver.tools import tool_registry
+
+logger = logging.getLogger(__name__)
 
 CommitsLookup = Callable[[Path], tuple[CommitInfo, CommitInfo]]
 
@@ -131,6 +134,18 @@ class ResolutionConfig(BaseModel):
     llm_timeout: int = Field(
         default=600,
         description="Per-request timeout in seconds for litellm.completion.",
+    )
+    fallback_model: str | None = Field(
+        default=None,
+        description="Fallback model name to use when primary model fails completely.",
+    )
+    fallback_api_key: str | None = Field(
+        default=None,
+        description="API key for the fallback model; None lets litellm use env vars.",
+    )
+    fallback_api_base: str | None = Field(
+        default=None,
+        description="Base URL for the fallback model; None uses the provider default.",
     )
     tool_call_budget: int = Field(
         default=15,
@@ -334,9 +349,10 @@ def run_resolution(
 
     Raises:
         BudgetExhausted: The per-attempt tool-call budget was hit.
-        LlmError: The resolver exhausted ``max_attempts`` without
-            producing a clean exit, OR the LLM invoked a non-allowed
-            tool name, OR a litellm response was malformed.
+        LlmError: The resolver exhausted all model attempts (primary +
+            optional fallback) without producing a clean exit, OR the
+            LLM invoked a non-allowed tool name, OR a litellm response
+            was malformed.
     """
     upstream, fork = commits_lookup(conflicted_path)
     base_context, _tools = assemble_base_context(
@@ -347,6 +363,9 @@ def run_resolution(
     )
 
     last_error: Exception | None = None
+
+    # Try primary model first, then fallback if configured.
+    primary_used = True
     for attempt_idx in range(config.max_attempts):
         # Start each attempt from the base messages so retry state
         # doesn't leak across attempts (other than the fix-up prompt).
@@ -385,9 +404,61 @@ def run_resolution(
 
         return content
 
-    # All attempts exhausted (each attempt ended in MalformedLlmResponse).
+    # Primary model exhausted all attempts. Try fallback if configured.
+    if config.fallback_model and not primary_used:
+        primary_used = False  # Mark that we're using fallback
+        logger.info(
+            f"Primary model {config.llm_model!r} exhausted all attempts; "
+            f"falling back to {config.fallback_model!r}"
+        )
+
+        for attempt_idx in range(config.max_attempts):
+            # Build fallback-specific config with only the fields we need.
+            fallback_config = ResolutionConfig(
+                llm_model=config.fallback_model,
+                llm_api_key=config.fallback_api_key,
+                llm_api_base=config.fallback_api_base,
+                llm_timeout=config.llm_timeout,
+                tool_call_budget=config.tool_call_budget,
+                max_attempts=config.max_attempts,
+            )
+
+            # Start each attempt from the base messages so retry state
+            # doesn't leak across attempts.
+            messages = [dict(m) for m in base_context.messages]
+            if fix_up_prompt and attempt_idx > 0:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous resolution failed the build. "
+                            f"Here is the fix-up instruction:\n\n{fix_up_prompt}"
+                        ),
+                    }
+                )
+
+            try:
+                content, _final_calls = _run_single_attempt(
+                    config=fallback_config,
+                    conflicted_path=conflicted_path,
+                    conflict_hunk=conflict_hunk,
+                    commits_lookup=commits_lookup,
+                    tool_runner=tool_runner,
+                    messages=messages,
+                    tool_calls_used=0,
+                )
+            except BudgetExhausted:
+                raise
+            except MalformedLlmResponse as exc:
+                last_error = exc
+                continue
+
+            return content
+
+    # All attempts exhausted (primary + fallback).
     raise LlmError(
-        f"resolver exhausted {config.max_attempts} attempts for {conflicted_path}: {last_error}"
+        f"resolver exhausted all model attempts (primary + fallback) "
+        f"for {conflicted_path}: {last_error}"
     )
 
 
